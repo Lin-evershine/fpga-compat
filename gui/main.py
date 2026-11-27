@@ -302,10 +302,23 @@ class MainWindow(QMainWindow):
         (root / "rtl").mkdir(exist_ok=True)
         (root / "constrs").mkdir(exist_ok=True)
         self.project_root = root
+        self._xpr_info = None          # 清掉旧工程的文件列表
+        self.top_module = "top"
         from compat.xpr import write_xpr
         top = "top"
         xpr = write_xpr(root, top)
+        # 重新解析刚生成的 xpr
+        from compat.xpr import parse_xpr_files
+        try:
+            self._xpr_info = parse_xpr_files(xpr)
+        except Exception:
+            pass
         self._refresh_tree()
+        from compat.project import load as _load_cfg
+        self.project_config = _load_cfg(root)
+        self.project_config.top = top
+        from compat.project import save as _save_cfg
+        _save_cfg(self.project_config)
         self.log.append(f"[工程] 新建: {root}")
         self.log.append(f"[工程] 已生成 {xpr.name}（顶层暂定 {top}）")
 
@@ -369,6 +382,57 @@ class MainWindow(QMainWindow):
             self._refresh_outline(self.current_file, txt)
         except Exception as e:
             QMessageBox.warning(self, t("msg_save_failed"), str(e))
+
+    def _check_ip_replacements(self) -> bool:
+        """实现前检查：有没有可替换但还没生成 .v 的 IP。
+
+        返回 True 表示可以继续，False 表示用户选择停止。
+        """
+        info = getattr(self, "_xpr_info", None)
+        if not info:
+            return True
+        ips = info.get("ips", [])
+        if not ips:
+            return True
+
+        from compat.xci import is_blk_mem_gen, is_clk_wiz, is_fifo_generator
+        pending = []
+        for xci in ips:
+            if not xci.exists():
+                continue
+            if xci.with_suffix(".v").exists():
+                continue
+            if (is_blk_mem_gen(str(xci)) or is_clk_wiz(str(xci))
+                    or is_fifo_generator(str(xci))):
+                pending.append(xci)
+
+        if not pending:
+            return True
+
+        names = "\n".join(f"  • {p.name}" for p in pending)
+        r = QMessageBox.question(
+            self, "IP 未替换",
+            f"发现 {len(pending)} 个可替换但还没生成等价 .v 的 IP：\n\n{names}\n\n"
+            "这些 IP 是 Vivado 专有的，开源工具链无法直接综合。\n\n"
+            "是 / 一键替换全部\n否 / 停止实现",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if r != QMessageBox.Yes:
+            self.log.append("[IP] 用户选择停止（有未替换的 IP）")
+            return False
+
+        # 一键替换
+        ok = 0
+        fail = []
+        for xci in pending:
+            try:
+                self._gen_ip_verilog(xci, quiet=True)
+                ok += 1
+            except Exception as e:
+                fail.append(f"{xci.name}: {e}")
+        self.log.append(f"[IP] 自动替换 {ok}/{len(pending)} 个")
+        if fail:
+            QMessageBox.warning(self, "部分失败", "\n".join(fail))
+        return True
 
     def _project_sources(self) -> list[Path]:
         """工程源文件：优先 .xpr 列表，否则 rtl/。"""
@@ -479,12 +543,60 @@ class MainWindow(QMainWindow):
         act.triggered.connect(lambda: self._gen_ip_verilog(p))
         menu.exec(self.tree.mapToGlobal(pos))
 
-    def _gen_ip_verilog(self, xci: Path):
+    def _gen_ip_verilog(self, xci: Path, quiet: bool = False):
         """把 .xci 生成同名同义的 .v，放在它旁边（不进 .xpr）。"""
-        from compat.xci import is_blk_mem_gen, parse_xci
+        from compat.xci import (is_blk_mem_gen, parse_xci, is_clk_wiz,
+                                parse_clk_wiz, is_fifo_generator)
         from compat.bram import generate
+        from compat import ip_templates as T
+
+        if is_clk_wiz(str(xci)):
+            p = parse_clk_wiz(str(xci))
+            try:
+                code = T.gen_clk_wiz_multi(xci.stem, p["fin_mhz"], p["outputs"],
+                                           reset_name=p.get("reset_name", "reset"))
+            except Exception as e:
+                QMessageBox.warning(self, "生成失败", f"clk_wiz 转换失败：{e}")
+                return
+            out = xci.with_suffix(".v")
+            out.write_text(code, encoding="utf-8")
+            info = getattr(self, "_xpr_info", None)
+            if info is not None and out not in info.get("sources", []):
+                info["sources"].append(out)
+            outs = ", ".join(f"{o['name']}={o['fout_mhz']:.0f}MHz" for o in p["outputs"])
+            self.log.append(f"[IP] clk_wiz {xci.stem}: {p['fin_mhz']:.0f}MHz -> {outs}")
+            self._refresh_tree()
+            QMessageBox.information(self, "完成",
+                f"已生成 {out.name}\n\n{p['fin_mhz']:.0f}MHz -> {outs}\n"
+                f"（用 MMCME2_BASE 原语，时序和原 IP 接近）")
+            return
+
+        if is_fifo_generator(str(xci)):
+            from compat.xci import parse_fifo_generator
+            fp = parse_fifo_generator(str(xci))
+            if not fp:
+                QMessageBox.warning(self, "生成失败", "无法从 .xci 解析 FIFO 参数")
+                return
+            try:
+                code = T.gen_fifo(xci.stem, width=fp["width"], depth=fp["depth"],
+                                  fwft=fp["fwft"], async_clk=not fp["sync"])
+            except Exception as e:
+                QMessageBox.warning(self, "生成失败", str(e))
+                return
+            out = xci.with_suffix(".v")
+            out.write_text(code, encoding="utf-8")
+            info = getattr(self, "_xpr_info", None)
+            if info is not None and out not in info.get("sources", []):
+                info["sources"].append(out)
+            self.log.append(f"[IP] fifo {xci.stem}: {fp['width']}x{fp['depth']} -> {out.name}")
+            self._refresh_tree()
+            if not quiet:
+                QMessageBox.information(self, "完成",
+                    f"已生成 {out.name}（{fp['width']} 位 x {fp['depth']} 深）")
+            return
+
         if not is_blk_mem_gen(str(xci)):
-            QMessageBox.information(self, "提示", "这个 IP 暂时不支持自动生成（只支持 BRAM/ROM）")
+            QMessageBox.information(self, "提示", "这个 IP 暂时不支持自动生成（支持 RAM/ROM/clk_wiz）")
             return
         try:
             p = parse_xci(str(xci))
@@ -1238,6 +1350,8 @@ Only Nexys A7-100T (xc7a100tcsg324-1) is supported.
         if not top:
             QMessageBox.information(self, "提示", "找不到顶层模块（rtl/ 下没有 .v）")
             return
+        if not self._check_ip_replacements():
+            return
         rtl = self._project_sources()
         if not rtl:
             QMessageBox.information(self, "提示", "没有源文件")
@@ -1256,15 +1370,25 @@ Only Nexys A7-100T (xc7a100tcsg324-1) is supported.
         if not top:
             QMessageBox.information(self, "提示", "找不到顶层模块")
             return
+        if not self._check_ip_replacements():
+            return
         rtl = self._project_sources()
         if not rtl:
             QMessageBox.information(self, "提示", "没有源文件")
             return
         xs = self._project_constrs()
-        xdc = xs[0] if xs else None
-        if not xdc:
+        if not xs:
             QMessageBox.information(self, "提示", "找不到 .xdc 约束文件")
             return
+        if len(xs) == 1:
+            xdc = xs[0]
+        else:
+            # 多个约束：合并成一个临时文件
+            merged = self.project_root / ".merged_constrs.xdc"
+            merged.write_text("\n".join(f.read_text(encoding="utf-8", errors="replace") for f in xs),
+                              encoding="utf-8")
+            xdc = merged
+            self.log.append(f"[工程] 合并了 {len(xs)} 个约束文件")
 
         from compat.config import get as _cfg
         DEV = _cfg("device"); FAM = _cfg("prjxray_family")
@@ -1506,8 +1630,13 @@ ls -lh {top}.bit
         if not code.strip():
             return
         if self.project_root:
-            ip_dir = self.project_root / "rtl"
-            ip_dir.mkdir(exist_ok=True)
+            # 写到工程的实际源目录（优先 sources_1/new，否则 rtl/）
+            srcs = self._project_sources()
+            if srcs:
+                ip_dir = srcs[0].parent
+            else:
+                ip_dir = self.project_root / "rtl"
+            ip_dir.mkdir(parents=True, exist_ok=True)
             out = ip_dir / f"{name}.v"
         else:
             out, _ = QFileDialog.getSaveFileName(self, "保存 IP 模块", f"{name}.v", "Verilog (*.v)")

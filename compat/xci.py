@@ -122,3 +122,109 @@ def is_blk_mem_gen(path: str) -> bool:
     if comp is None:
         return False
     return comp.get("{http://www.spiritconsortium.org/XMLSchema/SPIRIT/1685-2009}name", "") == "blk_mem_gen"
+
+
+def parse_clk_wiz(path: str) -> dict | None:
+    """解析 clk_wiz 的 .xci。
+
+    返回 {fin_mhz, outputs: [{fout_mhz, name}], input_name, reset_name}。
+    """
+    import re
+    from pathlib import Path
+    txt = Path(path).read_text(encoding="utf-8", errors="replace")
+    if "clk_wiz" not in txt:
+        return None
+
+    def get(key: str) -> str | None:
+        m = re.search(r'referenceId="MODELPARAM_VALUE\.' + key + r'">([^<]*)<', txt)
+        return m.group(1) if m else None
+
+    period = get("C_MMCM_CLKIN1_PERIOD") or get("C_PRIM_IN_FREQ")
+    if not period:
+        return None
+    try:
+        if get("C_MMCM_CLKIN1_PERIOD"):
+            fin = 1000.0 / float(period)
+        else:
+            fin = float(period)       # PRIM_IN_FREQ 是 MHz
+    except ValueError:
+        return None
+
+    outputs = []
+    # Vivado 的编号从 CLKOUT1 开始
+    for i in range(1, 9):
+        used = get(f"C_CLKOUT{i}_USED")
+        freq = get(f"C_CLKOUT{i}_REQUESTED_OUT_FREQ")
+        # CLKOUT1 总是存在（默认输出），CLKOUT2+ 需要 USED=1
+        if i == 1 or (used and used.strip() == "1"):
+            if freq:
+                try:
+                    outputs.append({"fout_mhz": float(freq), "name": f"clk_out{i}"})
+                except ValueError:
+                    pass
+    if not outputs:
+        # 回退：用 MMCM 参数算 CLKOUT0
+        mult = get("C_MMCM_CLKFBOUT_MULT_F")
+        div = get("C_MMCM_CLKOUT0_DIVIDE_F")
+        if mult and div:
+            try:
+                outputs.append({"fout_mhz": fin * float(mult) / float(div),
+                                "name": "clk_out1"})
+            except ValueError:
+                pass
+    if not outputs:
+        return None
+
+    # Vivado clk_wiz 默认低有效复位（端口名 resetn）
+    reset_name = "reset" if get("C_RESET_ACTIVE_LOW") == "0" else "resetn"
+    return {
+        "fin_mhz": fin,
+        "outputs": outputs,
+        "input_name": "clk_in1" if get("C_PRIM_SOURCE") != "No buffer" else "clk_in1",
+        "reset_name": reset_name,
+    }
+
+
+def is_clk_wiz(path: str) -> bool:
+    return parse_clk_wiz(path) is not None
+
+
+def is_fifo_generator(path: str) -> bool:
+    from pathlib import Path
+    txt = Path(path).read_text(encoding="utf-8", errors="replace")
+    return "fifo_generator" in txt
+
+
+def parse_fifo_generator(path: str) -> dict | None:
+    """解析 fifo_generator 的 .xci。
+
+    返回 {width, depth, sync, fwft}，失败返回 None。
+    """
+    import re
+    from pathlib import Path
+    txt = Path(path).read_text(encoding="utf-8", errors="replace")
+    if "fifo_generator" not in txt:
+        return None
+
+    def get(key: str, default=None):
+        m = re.search(r'referenceId="MODELPARAM_VALUE\.' + key + r'">([^<]*)<', txt)
+        return m.group(1) if m else default
+
+    din = get("C_DIN_WIDTH")
+    dout = get("C_DOUT_WIDTH", din)
+    wr_depth = get("C_WR_DEPTH")
+    rd_depth = get("C_RD_DEPTH", wr_depth)
+    common = get("C_COMMON_CLOCK", "1")
+    fwft = get("C_FIRST_WORD_FALL_THROUGH", "0")
+
+    try:
+        width = int(dout or din or 8)
+        depth = int(rd_depth or wr_depth or 16)
+    except (TypeError, ValueError):
+        return None
+    return {
+        "width": width,
+        "depth": depth,
+        "sync": str(common).strip() in ("1", "true", "TRUE"),
+        "fwft": str(fwft).strip() in ("1", "true", "TRUE"),
+    }

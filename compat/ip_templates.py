@@ -23,34 +23,40 @@ def gen_fifo(name: str, width: int = 8, depth: int = 16,
 def _gen_fifo_sync(name, width, depth, aw, ptr_bits, fwft) -> str:
     if fwft:
         rdata_logic = """    // FWFT：读请求时直接出数（组合旁路）
-    assign rd_data = mem[rd_ptr[AWM1:0]];
-    always @(posedge clk) begin
-        if (rd_en && !empty) begin
+    assign dout = empty ? {WIDTH{1'b0}} : mem[rd_ptr[AWM1:0]];
+    always @(posedge clk or posedge srst) begin
+        if (srst) begin
+            rd_ptr <= 0;
+        end else if (rd_en && !empty) begin
             rd_ptr <= rd_ptr + 1'b1;
         end
     end"""
     else:
         rdata_logic = """    // 标准模式：先出旧值，读请求后更新
-    always @(posedge clk) begin
-        if (rd_en && !empty) begin
-            rd_data_q <= mem[rd_ptr[AWM1:0]];
+    always @(posedge clk or posedge srst) begin
+        if (srst) begin
+            rd_ptr <= 0;
+            dout_q <= 0;
+        end else if (rd_en && !empty) begin
+            dout_q <= mem[rd_ptr[AWM1:0]];
             rd_ptr <= rd_ptr + 1'b1;
         end
     end
-    assign rd_data = rd_data_q;"""
+    assign dout = dout_q;"""
 
-    regs = "" if fwft else "    reg [%d:0] rd_data_q;\n" % (width - 1)
-    rdata_logic = rdata_logic.replace("AWM1", str(aw - 1))
+    regs = "" if fwft else "    reg [%d:0] dout_q;\n" % (width - 1)
+    rdata_logic = rdata_logic.replace("AWM1", str(aw - 1)).replace("WIDTH", str(width))
 
-    return f'''// FIFO（同步，深度 {depth}，位宽 {width}）
+    return f'''// FIFO（同步，深度 {depth}，位宽 {width}
+// 端口名和 Vivado fifo_generator 一致（din/dout/srst）
 module {name} (
     input  wire           clk,
-    input  wire           rst,
+    input  wire           srst,
     input  wire           wr_en,
-    input  wire [{width-1}:0] wr_data,
+    input  wire [{width-1}:0] din,
     output wire           full,
     input  wire           rd_en,
-    output wire [{width-1}:0] rd_data,
+    output wire [{width-1}:0] dout,
     output wire           empty
 );
     localparam AW = {aw};
@@ -60,11 +66,11 @@ module {name} (
     assign full  = (wr_ptr[AW] != rd_ptr[AW]) && (wr_ptr[AW-1:0] == rd_ptr[AW-1:0]);
     assign empty = (wr_ptr == rd_ptr);
 
-    always @(posedge clk or posedge rst) begin
-        if (rst) begin
+    always @(posedge clk or posedge srst) begin
+        if (srst) begin
             wr_ptr <= 0;
         end else if (wr_en && !full) begin
-            mem[wr_ptr[AW-1:0]] <= wr_data;
+            mem[wr_ptr[AW-1:0]] <= din;
             wr_ptr <= wr_ptr + 1'b1;
         end
     end
@@ -79,15 +85,14 @@ def _gen_fifo_async(name, width, depth, aw, ptr_bits) -> str:
 module {name} (
     // 写侧
     input  wire           wr_clk,
-    input  wire           wr_rst,
+    input  wire           srst,
     input  wire           wr_en,
-    input  wire [{width-1}:0] wr_data,
+    input  wire [{width-1}:0] din,
     output wire           full,
     // 读侧
     input  wire           rd_clk,
-    input  wire           rd_rst,
     input  wire           rd_en,
-    output reg  [{width-1}:0] rd_data,
+    output reg  [{width-1}:0] dout,
     output wire           empty
 );
     localparam AW = {aw};
@@ -107,8 +112,8 @@ module {name} (
     wire [AW:0] rd_ptr_gray_next = (rd_ptr_next >> 1) ^ rd_ptr_next;
 
     // 写侧
-    always @(posedge wr_clk or posedge wr_rst) begin
-        if (wr_rst) begin
+    always @(posedge wr_clk) begin
+        if (srst) begin
             wr_ptr <= 0;
             wr_ptr_gray <= 0;
             rd_ptr_gray_sync1 <= 0;
@@ -117,7 +122,7 @@ module {name} (
             rd_ptr_gray_sync1 <= rd_ptr_gray;
             rd_ptr_gray_sync2 <= rd_ptr_gray_sync1;
             if (wr_en && !full) begin
-                mem[wr_ptr[AW-1:0]] <= wr_data;
+                mem[wr_ptr[AW-1:0]] <= din;
                 wr_ptr <= wr_ptr_next;
                 wr_ptr_gray <= wr_ptr_gray_next;
             end
@@ -125,8 +130,8 @@ module {name} (
     end
 
     // 读侧
-    always @(posedge rd_clk or posedge rd_rst) begin
-        if (rd_rst) begin
+    always @(posedge rd_clk) begin
+        if (srst) begin
             rd_ptr <= 0;
             rd_ptr_gray <= 0;
             wr_ptr_gray_sync1 <= 0;
@@ -135,7 +140,7 @@ module {name} (
             wr_ptr_gray_sync1 <= wr_ptr_gray;
             wr_ptr_gray_sync2 <= wr_ptr_gray_sync1;
             if (rd_en && !empty) begin
-                rd_data <= mem[rd_ptr[AW-1:0]];
+                dout <= mem[rd_ptr[AW-1:0]];
                 rd_ptr <= rd_ptr_next;
                 rd_ptr_gray <= rd_ptr_gray_next;
             end
@@ -168,8 +173,8 @@ module {name} (
     reg [{cnt_bits-1}:0] cnt;
     reg clk_out_raw;
 
-    always @(posedge clk_in or posedge rst) begin
-        if (rst) begin
+    always @(posedge clk_in or posedge srst) begin
+        if (srst) begin
             cnt <= 0;
             clk_out_raw <= 1'b0;
         end else if (cnt == HALF - 1) begin
@@ -192,8 +197,8 @@ module {name} (
     reg [{cnt_bits-1}:0] cnt;
     reg clk_out_r;
 
-    always @(posedge clk_in or posedge rst) begin
-        if (rst) begin
+    always @(posedge clk_in or posedge srst) begin
+        if (srst) begin
             cnt <= 0;
             clk_out_r <= 1'b0;
         end else if (cnt == HALF - 1) begin
@@ -228,7 +233,7 @@ module {name} (
     reg btn_sync1, btn_sync2;
 
     // 两级同步（防亚稳态）
-    always @(posedge clk or posedge rst) begin
+    always @(posedge clk or posedge srst) begin
         if (rst) begin
             btn_sync1 <= 1'b{"1" if active_low else "0"};
             btn_sync2 <= 1'b{"1" if active_low else "0"};
@@ -239,8 +244,8 @@ module {name} (
     end
 
     // 计数去抖
-    always @(posedge clk or posedge rst) begin
-        if (rst) begin
+    always @(posedge clk or posedge srst) begin
+        if (srst) begin
             cnt <= 0;
             btn_out <= 1'b{"1" if active_low else "0"};
         end else if (btn_sync2 != btn_out) begin
@@ -275,10 +280,136 @@ module {name} (
     reg [{cnt_bits-1}:0] cnt;
     assign ce = (cnt == DIV - 1);
 
-    always @(posedge clk or posedge rst) begin
+    always @(posedge clk or posedge srst) begin
         if (rst) cnt <= 0;
         else if (cnt == DIV - 1) cnt <= 0;
         else cnt <= cnt + 1'b1;
     end
 endmodule
 '''
+
+
+def gen_clk_wiz(name: str, fin_mhz: float, fout_mhz: float,
+                input_name: str = "clk_in1", output_name: str = "clk_out1") -> str:
+    """单路输出（转调 gen_clk_wiz_multi，保持端口名和 Vivado 一致）。"""
+    return gen_clk_wiz_multi(name, fin_mhz,
+                             [{"fout_mhz": fout_mhz, "name": output_name}],
+                             input_name=input_name, reset_name="resetn")
+
+
+def gen_fifo_generator(name: str, width: int, depth: int,
+                       sync: bool = True, fwft: bool = False) -> str:
+    """Vivado fifo_generator 的等价实现（复用 gen_fifo）。"""
+    return gen_fifo(name, width=width, depth=depth, fwft=fwft, async_clk=not sync)
+
+
+def gen_clk_wiz_multi(name: str, fin_mhz: float, outputs: list,
+                      input_name: str = "clk_in1",
+                      reset_name: str = "resetn") -> str:
+    """clk_wiz 多路输出等价实现。
+
+    整数分频用分频器（无 MMCM），非整数用 MMCME2_BASE 原语。
+    outputs: [{"fout_mhz": 25.0, "name": "clk_out1"}, ...]
+    """
+    # 逐个判断是否整数分频
+    plans = []
+    use_mmcm = False
+    for o in outputs:
+        fout = o["fout_mhz"]
+        ratio = fin_mhz / fout if fout else 0
+        ratio_r = round(ratio)
+        if ratio_r >= 1 and abs(ratio - ratio_r) / ratio < 0.02 and ratio_r % 2 == 0:
+            plans.append({"kind": "div", "name": o["name"], "ratio": ratio_r})
+        else:
+            use_mmcm = True
+            plans.append({"kind": "mmcm", "name": o["name"], "fout": fout})
+
+    lines = []
+    lines.append(f"// 由 fpga-compat 自动生成，替代 Vivado clk_wiz IP：{name}")
+    lines.append(f"// 输入 {fin_mhz}MHz")
+    for o in outputs:
+        lines.append(f"//   输出 {o['name']} = {o['fout_mhz']}MHz")
+    lines.append("`timescale 1ns / 1ps")
+    lines.append("")
+    lines.append(f"module {name} (")
+
+    ports = [f"    input  wire {input_name}"]
+    if reset_name:
+        ports.append(f"    input  wire {reset_name}")
+    for o in outputs:
+        ports.append(f"    output wire {o['name']}")
+    ports.append("    output wire locked")
+    lines.append(",\n".join(ports))
+    lines.append(");")
+
+    if use_mmcm:
+        # 用 MMCME2_BASE 覆盖全部输出
+        mult = max(2.0, min(64.0, round(fin_mhz and (fin_mhz / min(o["fout_mhz"] for o in outputs)) or 8)))
+        # 找一个 MULT，使所有输出都是整数分频
+        MULT = 8.0
+        for cand_mult in range(8, 65):
+            ok = True
+            for o in outputs:
+                div = fin_mhz * cand_mult / o["fout_mhz"]
+                if abs(div - round(div)) > 0.01:
+                    ok = False
+                    break
+            if ok:
+                MULT = float(cand_mult)
+                break
+        lines.append(f"    localparam real MULT = {MULT};")
+        lines.append("    wire clkfb;")
+        lines.append("    MMCME2_BASE #(")
+        lines.append(f"        .CLKIN1_PERIOD({1000.0/fin_mhz}),")
+        lines.append("        .CLKFBOUT_MULT_F(MULT),")
+        lines.append("        .DIVCLK_DIVIDE(1),")
+        idx = 0
+        for i, p in enumerate(plans):
+            fout = p.get("fout", fin_mhz * MULT / max(1, round(fin_mhz * MULT / fin_mhz)))
+            fout = p.get("fout") or (fin_mhz / p.get("ratio", 1))
+            div = fin_mhz * MULT / fout
+            if i == 0:
+                lines.append(f"        .CLKOUT0_DIVIDE_F({div:.3f}),")
+            else:
+                lines.append(f"        .CLKOUT{i}_DIVIDE({max(1, round(div))}),")
+        lines.append("        .CLKOUT0_PHASE(0.0),")
+        lines.append("        .CLKOUT0_DUTY_CYCLE(0.5)")
+        lines.append("    ) u_mmcm (")
+        lines.append(f"        .CLKIN1({input_name}), .CLKFBIN(clkfb), .CLKFBOUT(clkfb),")
+        # MMCM 的 RST 是高有效；如果端口是 resetn（低有效）需要取反
+        if reset_name:
+            rst_expr = f"~{reset_name}"
+        else:
+            rst_expr = "1'b0"
+        lines.append(f"        .LOCKED(locked), .RST({rst_expr}), .PWRDWN(1'b0),")
+        conns = []
+        for i, o in enumerate(outputs):
+            conns.append(f"        .CLKOUT{i}({o['name']})")
+        lines.append(",\n".join(conns))
+        lines.append("    );")
+    else:
+        # 全整数分频
+        for p in plans:
+            ratio = p["ratio"]
+            half = ratio // 2
+            cnt_bits = max(1, (half - 1).bit_length()) if half > 1 else 1
+            lines.append(f"    // {p['name']}: {ratio} 分频")
+            lines.append(f"    reg [{cnt_bits-1}:0] cnt_{p['name']};")
+            lines.append(f"    reg {p['name']}_r;")
+            lines.append(f"    always @(posedge {input_name} or negedge {reset_name}) begin")
+            lines.append(f"        if (!{reset_name}) begin")
+            lines.append(f"            cnt_{p['name']} <= 0;")
+            lines.append(f"            {p['name']}_r <= 1'b0;")
+            lines.append(f"        end else if (cnt_{p['name']} == {half} - 1) begin")
+            lines.append(f"            cnt_{p['name']} <= 0;")
+            lines.append(f"            {p['name']}_r <= ~{p['name']}_r;")
+            lines.append(f"        end else begin")
+            lines.append(f"            cnt_{p['name']} <= cnt_{p['name']} + 1'b1;")
+            lines.append(f"        end")
+            lines.append(f"    end")
+            lines.append(f"    assign {p['name']} = {p['name']}_r;")
+        lines.append("")
+        lines.append("    assign locked = 1'b1;   // 分频器没有 lock 概念")
+
+    lines.append("endmodule")
+    return "\n".join(lines) + "\n"

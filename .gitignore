@@ -24,3 +24,5 @@ prjxray-db/
 *.json.bak
 *.vcd
 *.vvp
+.DS_Store
+*.DS_Store

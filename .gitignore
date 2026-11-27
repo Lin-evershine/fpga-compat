@@ -1,0 +1,26 @@
+# 打包产物
+dist/
+dist_tools/
+build/
+__pycache__/
+*.pyc
+.Python
+icon.iconset/
+
+# 工具链（太大，不进仓库）
+tools/
+.toolchain/
+nextpnr/
+prjxray/
+prjxray-db/
+.pylib/
+.ccache/
+.pyinstaller/
+
+# 临时文件
+*.bit
+*.fasm
+*.frames
+*.json.bak
+*.vcd
+*.vvp

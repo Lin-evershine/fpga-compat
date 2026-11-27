@@ -1,0 +1,1288 @@
+"""FPGA Compat 主窗口。
+
+布局模仿 Vivado：
+- 菜单栏（文件/编辑/工程/工具/帮助）
+- 工具栏（新建/打开/构建/烧录）
+- 左侧工程树
+- 右侧编辑器（占位）
+- 底部日志
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+# 允许直接运行 gui/main.py（把项目根加入 sys.path）
+# 兼容源码运行和 PyInstaller 打包后的 .app
+if getattr(sys, "frozen", False):
+    # 打包后：__file__ 在 .app/Contents/MacOS/，数据在 Contents/Resources/
+    _ROOT = Path(sys._MEIPASS) if hasattr(sys, "_MEIPASS") else Path(sys.executable).parent
+    # 工具链在 .app 外面（同目录）
+    _APP_DIR = Path(sys.executable).parent.parent.parent.parent  # .app 所在目录
+else:
+    _ROOT = Path(__file__).resolve().parent.parent
+    _APP_DIR = _ROOT
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+def _find_tools():
+    """找工具链目录（不硬编码路径）。
+
+    优先级：
+    1. 环境变量 FPGA_COMPAT_TOOLS
+    2. .app 旁边的 tools/
+    3. 项目内 tools/（内部打包）
+    4. 项目上一级（开发时）
+    """
+    env = os.environ.get("FPGA_COMPAT_TOOLS")
+    if env and Path(env).exists():
+        return Path(env)
+    # .app 内：Contents/Resources/tools（_ROOT 是 Contents/Frameworks）
+    candidates = [
+        _ROOT.parent / "Resources" / "tools",   # .app/Contents/Resources/tools
+        _APP_DIR / "tools",
+        _ROOT / "tools",
+    ]
+    for cand in candidates:
+        if cand.exists():
+            return cand
+    return _ROOT.parent
+
+
+TOOLS = _find_tools()
+
+from PySide6.QtCore import Qt, QProcess, QSize, QEvent
+from PySide6.QtGui import QAction, QIcon
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QTreeWidget, QTreeWidgetItem, QTextEdit, QTextBrowser, QSplitter,
+    QFileDialog, QMessageBox, QLabel, QPushButton, QTabWidget, QPlainTextEdit,
+    QDialog, QToolButton, QMenu, QMenuBar, QFrame,
+)
+
+ROOT = Path(__file__).resolve().parent.parent
+
+from gui.editor import CodeEditor
+from gui.i18n import t, set_lang, current_lang, LANG_NAMES, log_pair
+
+
+
+class CollapsibleBar(QWidget):
+    """折叠工具栏：横排标题，悬停弹出下拉菜单（竖排）。"""
+
+    def __init__(self, title: str, actions, parent=None):
+        super().__init__(parent)
+        self.title = title
+        self.actions = actions
+        self.setMinimumHeight(24)
+        self.setMaximumHeight(24)
+        self.setStyleSheet("""
+            CollapsibleBar { background: #f7f7f7; border-bottom: 1px solid #e0e0e0; }
+        """)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(2, 0, 2, 0)
+        lay.setSpacing(0)
+
+        self.btn = QToolButton()
+        self.btn.setText(title)
+        self.btn.setPopupMode(QToolButton.InstantPopup)
+        self.btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        self.btn.setStyleSheet("QToolButton { padding: 1px 10px; font-size: 12px; font-weight: bold; border: none; }")
+        menu = QMenu(self)
+        for a in actions:
+            menu.addAction(a)
+        self.btn.setMenu(menu)
+        # 悬停自动弹出
+        self.btn.installEventFilter(self)
+        lay.addWidget(self.btn)
+        lay.addStretch(1)
+
+    def eventFilter(self, obj, event):
+        if obj is self.btn:
+            if event.type() == QEvent.Enter:
+                # 关掉其他栏的菜单，然后弹出自己的
+                win = self.window()
+                for bar in getattr(win, "_all_bars", []):
+                    if bar is not self and bar.btn.menu().isVisible():
+                        bar.btn.menu().hide()
+                # popup 不阻塞，菜单显示时鼠标还能移到别处
+                pos = self.btn.mapToGlobal(self.btn.rect().bottomLeft())
+                self.btn.menu().popup(pos)
+            elif event.type() == QEvent.Leave:
+                # 鼠标离开按钮时延迟关闭（给菜单留出进入时间）
+                from PySide6.QtCore import QTimer
+                QTimer.singleShot(150, self._maybe_close_menu)
+        return super().eventFilter(obj, event)
+
+    def _maybe_close_menu(self):
+        """鼠标既不在按钮上也不在菜单上时关闭菜单。"""
+        from PySide6.QtGui import QCursor
+        from PySide6.QtCore import QPoint
+        menu = self.btn.menu()
+        if not menu.isVisible():
+            return
+        cursor = QCursor.pos()
+        on_btn = self.btn.rect().contains(self.btn.mapFromGlobal(cursor))
+        on_menu = menu.rect().contains(menu.mapFromGlobal(cursor))
+        if not on_btn and not on_menu:
+            menu.hide()
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("FPGA Compat — 开源 FPGA 工具链")
+        self.resize(1280, 820)
+        self.project_root: Path | None = None
+        self.project_config = None
+        self.current_file: Path | None = None
+        self.top_module: str | None = None
+        from compat.config import get as _cfg
+        self.board_id: str = _cfg("board")
+        self.proc: QProcess | None = None
+
+        self._build_actions()
+        self._build_menu()
+        self._build_central()
+        self.statusBar().showMessage("就绪")
+        self._check_toolchain()
+
+    # ---------- UI 构建 ----------
+    def _build_actions(self):
+        self.act_new_file = QAction(t("new_file"), self, shortcut="Ctrl+Shift+N", triggered=self.on_new_file)
+        self.act_open_file = QAction(t("open_file"), self, shortcut="Ctrl+Shift+O", triggered=self.on_open_file)
+        self.act_save = QAction(t("save"), self, shortcut="Ctrl+S", triggered=self.on_save)
+        self.act_new = QAction(t("new_project"), self, shortcut="Ctrl+N", triggered=self.on_new)
+        self.act_open = QAction(t("open_project"), self, shortcut="Ctrl+O", triggered=self.on_open)
+        self.act_build = QAction(t("build"), self, shortcut="F7", triggered=self.on_build)
+        self.act_flash = QAction(t("flash"), self, shortcut="F8", triggered=self.on_flash)
+        self.act_ip = QAction(t("ip_config"), self, triggered=self.on_ip)
+        self.act_check = QAction(t("check_syntax"), self, shortcut="F6", triggered=self.on_check_syntax)
+        self.act_sim = QAction(t("simulate"), self, shortcut="F5", triggered=self.on_sim)
+        self.act_synth = QAction(t("synthesize"), self, shortcut="Ctrl+F7", triggered=self.on_synth)
+        self.act_bit = QAction(t("gen_bit"), self, shortcut="Ctrl+B", triggered=self.on_genbit)
+        self.act_top = QAction(t("set_top"), self, triggered=self.on_set_top)
+        self.act_xpr = QAction(t("export_xpr"), self, triggered=self.on_export_xpr)
+        self.act_report = QAction(t("resource_report"), self, triggered=self.on_report)
+        self.act_wave = QAction(t("waveform"), self, triggered=self.on_wave)
+        self.act_gen_tb = QAction(t("gen_tb"), self, triggered=self.on_gen_tb)
+        self.act_add_file = QAction(t("add_file"), self, triggered=self.on_add_file)
+        self.act_rm_file = QAction(t("remove_file"), self, triggered=self.on_remove_file)
+        self.act_quit = QAction(t("quit"), self, shortcut="Ctrl+Q", triggered=self.close)
+        self.act_help = QAction(t("help"), self, shortcut="F1", triggered=self.on_help)
+        self.act_lang_zh = QAction("中文", self, triggered=lambda: self.on_set_lang("zh"))
+        self.act_lang_en = QAction("English", self, triggered=lambda: self.on_set_lang("en"))
+        # action -> i18n key（切换语言时重设文本）
+        self._act_keys = {
+            self.act_new_file: "new_file", self.act_open_file: "open_file",
+            self.act_save: "save", self.act_new: "new_project", self.act_open: "open_project",
+            self.act_add_file: "add_file", self.act_rm_file: "remove_file",
+            self.act_gen_tb: "gen_tb", self.act_top: "set_top", self.act_ip: "ip_config",
+            self.act_xpr: "export_xpr", self.act_check: "check_syntax", self.act_sim: "simulate",
+            self.act_wave: "waveform", self.act_synth: "synthesize", self.act_bit: "gen_bit",
+            self.act_report: "resource_report", self.act_build: "build", self.act_flash: "flash",
+            self.act_quit: "quit", self.act_help: "help",
+        }
+
+    def _build_menu(self):
+        mb = self.menuBar()
+        mb.setNativeMenuBar(True)
+        mb.setStyleSheet("QMenuBar { background: #f7f7f7; } QMenuBar::item { padding: 3px 12px; }")
+        m_file = mb.addMenu(t("menu_file"))
+        m_file.addActions([self.act_new_file, self.act_open_file, self.act_save])
+        m_file.addSeparator()
+        m_file.addAction(self.act_quit)
+
+        m_edit = mb.addMenu(t("menu_edit"))
+        m_edit.addAction(QAction(t("undo"), self, shortcut="Ctrl+Z"))
+
+        m_proj = mb.addMenu(t("menu_project"))
+        m_proj.addActions([self.act_new, self.act_open])
+        m_proj.addSeparator()
+        m_proj.addAction(self.act_gen_tb)
+        m_proj.addActions([self.act_add_file, self.act_rm_file])
+        m_proj.addSeparator()
+        m_proj.addAction(self.act_top)
+        m_proj.addAction(self.act_xpr)
+        m_proj.addAction(self.act_ip)
+
+        m_tool = mb.addMenu(t("menu_impl"))
+        m_tool.addActions([self.act_check, self.act_sim, self.act_wave])
+        m_tool.addSeparator()
+        m_tool.addActions([self.act_synth, self.act_bit, self.act_report])
+        m_tool.addSeparator()
+        m_tool.addActions([self.act_build, self.act_flash])
+
+        m_help = mb.addMenu(t("menu_help"))
+        m_help.addAction(self.act_help)
+        m_lang = m_help.addMenu(t("menu_lang"))
+        m_lang.addAction(self.act_lang_zh)
+        m_lang.addAction(self.act_lang_en)
+        m_help.addAction(QAction(t("about"), self))
+
+
+    def _build_central(self):
+        splitter = QSplitter(Qt.Horizontal)
+
+        # 左：工程树 + 大纲（标签页）
+        self.left_tabs = QTabWidget()
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabel("工程")
+        self.tree.itemDoubleClicked.connect(self.on_tree_double)
+        self.left_tabs.addTab(self.tree, "工程")
+
+        self.outline = QTreeWidget()
+        self.outline.setHeaderLabel("符号")
+        self.outline.itemDoubleClicked.connect(self.on_outline_double)
+        self.left_tabs.addTab(self.outline, "大纲")
+        splitter.addWidget(self.left_tabs)
+
+        # 右：编辑器 + 日志（垂直分割）
+        right = QSplitter(Qt.Vertical)
+        self.tabs = QTabWidget()
+        self.tabs.setTabsClosable(True)
+        self.tabs.tabCloseRequested.connect(self._close_tab)
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+        right.addWidget(self.tabs)
+
+        self.log = QTextBrowser()
+        self.log.setOpenExternalLinks(False)
+        self.log.anchorClicked.connect(self._on_log_link)
+        self.log.append("[FPGA Compat] 就绪。打开工程开始。")
+        right.addWidget(self.log)
+        right.setSizes([600, 200])
+
+        splitter.addWidget(right)
+        splitter.setSizes([300, 980])
+
+        # 窗口内折叠菜单（QMenuBar，保存 self 引用防止被回收）
+        tb_row = QWidget()
+        tb_row.setStyleSheet("QWidget { background: #f7f7f7; }")
+        th = QHBoxLayout(tb_row)
+        th.setContentsMargins(0, 0, 0, 0)
+        th.setSpacing(0)
+        self.inner_menu = QMenuBar(tb_row)
+        self.inner_menu.setNativeMenuBar(False)
+        self.inner_menu.setStyleSheet(
+            "QMenuBar { background: #f7f7f7; }"
+            "QMenuBar::item { padding: 2px 14px; }"
+            "QMenuBar::item:selected { background: #0a84ff; color: white; }"
+            "QMenuBar::item:pressed { background: #0a84ff; color: white; }"
+            "QMenu { background: white; border: 1px solid #d0d0d0; }"
+            "QMenu::item { padding: 4px 24px; }"
+            "QMenu::item:selected { background: #0a84ff; color: white; }")
+        mf = self.inner_menu.addMenu("📄 文件")
+        mf.addActions([self.act_new_file, self.act_open_file, self.act_save])
+        mp = self.inner_menu.addMenu("📁 工程")
+        mp.addActions([self.act_new, self.act_open, self.act_add_file, self.act_rm_file,
+                       self.act_gen_tb, self.act_top, self.act_ip, self.act_xpr])
+        mi = self.inner_menu.addMenu("⚙️ 实现")
+        mi.addActions([self.act_check, self.act_sim, self.act_wave, self.act_synth,
+                       self.act_bit, self.act_report, self.act_build, self.act_flash])
+        th.addWidget(self.inner_menu)
+        th.addStretch(1)
+
+        container = QWidget()
+        v = QVBoxLayout(container)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(0)
+        v.addWidget(tb_row)
+        v.addWidget(splitter, 1)
+        self.setCentralWidget(container)
+
+    # ---------- 文件/工程 ----------
+    def on_new(self):
+        d = QFileDialog.getExistingDirectory(self, "选择新工程目录")
+        if not d:
+            return
+        root = Path(d)
+        (root / "rtl").mkdir(exist_ok=True)
+        (root / "constrs").mkdir(exist_ok=True)
+        self.project_root = root
+        from compat.xpr import write_xpr
+        top = "top"
+        xpr = write_xpr(root, top)
+        self._refresh_tree()
+        self.log.append(f"[工程] 新建: {root}")
+        self.log.append(f"[工程] 已生成 {xpr.name}（顶层暂定 {top}）")
+
+    def on_open(self):
+        f, _ = QFileDialog.getOpenFileName(self, "打开工程", str(Path.home()), "Vivado 工程 (*.xpr)")
+        if not f:
+            return
+        from compat.xpr import parse_xpr
+        try:
+            info = parse_xpr(Path(f))
+        except Exception as e:
+            QMessageBox.warning(self, t("msg_open_failed"), str(e))
+            return
+        self.project_root = info["project_dir"]
+        self.top_module = info.get("top") or None
+        # 更新所有已打开编辑器的工程目录
+        for i in range(self.tabs.count()):
+            w = self.tabs.widget(i)
+            if isinstance(w, CodeEditor):
+                w.set_root(TOOLS)
+                w.set_project(self.project_root)
+        self._refresh_tree()
+        self._refresh_outline_project()
+        from compat.project import load as _load_cfg
+        self.project_config = _load_cfg(self.project_root)
+        if self.project_config.top:
+            self.top_module = self.project_config.top
+        self.bar_impl_extra = None
+        self.log.append(f"[工程] 打开 {f}")
+        self.log.append(f"[工程] 目录={self.project_root} 顶层={self.top_module} part={info.get('part')}")
+
+    def on_new_file(self):
+        """新建文件：在当前工程 rtl/ 下创建，或让用户选位置。"""
+        start = str(self.project_root / "rtl") if self.project_root else ""
+        path, _ = QFileDialog.getSaveFileName(self, "新建文件", start,
+                                              "Verilog (*.v *.sv);;约束 (*.xdc);;所有文件 (*)")
+        if not path:
+            return
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text("", encoding="utf-8")
+        self._open_file(Path(path))
+        self._refresh_tree()
+        self.log.append(f"[文件] 新建 {path}")
+
+    def on_open_file(self):
+        start = str(self.project_root) if self.project_root else ""
+        path, _ = QFileDialog.getOpenFileName(self, "打开文件", start,
+                                              "所有文件 (*);;Verilog (*.v *.sv);;约束 (*.xdc)")
+        if path:
+            self._open_file(Path(path))
+
+    def on_save(self):
+        if not self.current_file:
+            QMessageBox.information(self, "提示", t("msg_no_file"))
+            return
+        try:
+            txt = self.editor.toPlainText()
+            self.current_file.write_text(txt, encoding="utf-8")
+            self.log.append(f"[文件] 保存 {self.current_file}")
+            self._refresh_outline(self.current_file, txt)
+        except Exception as e:
+            QMessageBox.warning(self, t("msg_save_failed"), str(e))
+
+    def _refresh_tree(self):
+        self.tree.clear()
+        if not self.project_root:
+            return
+        root_item = QTreeWidgetItem([self.project_root.name])
+        self.tree.addTopLevelItem(root_item)
+        for sub in ("rtl", "constrs", "ip"):
+            p = self.project_root / sub
+            if not p.exists():
+                continue
+            node = QTreeWidgetItem([sub])
+            root_item.addChild(node)
+            for f in sorted(p.iterdir()):
+                if not f.is_file():
+                    continue
+                # 自动忽略非工程文件
+                if f.name.startswith(".") or f.name.endswith((".bak", "~", ".tmp", ".log", ".json", ".fasm", ".frames", ".bit", ".vp")):
+                    continue
+                if sub == "rtl" and f.suffix not in (".v", ".sv", ".vh"):
+                    continue
+                if sub == "constrs" and f.suffix != ".xdc":
+                    continue
+                node.addChild(QTreeWidgetItem([f.name]))
+        root_item.setExpanded(True)
+
+    def on_tree_double(self, item, col):
+        # 双击文件打开
+        if not self.project_root:
+            return
+        path = self.project_root / item.parent().text(0) / item.text(0)
+        if path.is_file():
+            self._open_file(path)
+
+    def _open_file(self, path: Path):
+        # 已打开则切换
+        for i in range(self.tabs.count()):
+            w = self.tabs.widget(i)
+            if isinstance(w, CodeEditor) and w.file_path == path:
+                self.tabs.setCurrentIndex(i)
+                return
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except Exception as e:
+            QMessageBox.warning(self, t("msg_open_failed"), str(e))
+            return
+        ed = CodeEditor()
+        ed.set_root(TOOLS)
+        ed.set_project(self.project_root)
+        ed.set_file(path, text)
+        self.tabs.addTab(ed, path.name)
+        self.tabs.setCurrentWidget(ed)
+        self.current_file = path
+        if self.project_config:
+            from compat.project import add_recent, save as _save_cfg
+            add_recent(self.project_config, path)
+            _save_cfg(self.project_config)
+        self.log.append(f"[编辑] 打开 {path}")
+        # 内容变化后延迟刷新大纲
+        if not hasattr(self, "_outline_timer"):
+            from PySide6.QtCore import QTimer
+            self._outline_timer = QTimer(self)
+            self._outline_timer.setSingleShot(True)
+            self._outline_timer.setInterval(800)
+            self._outline_timer.timeout.connect(self._refresh_outline_from_editor)
+        try:
+            ed.textChanged.disconnect(self._outline_timer.start)
+        except (TypeError, RuntimeError):
+            pass
+        ed.textChanged.connect(self._outline_timer.start)
+        self._refresh_outline_project()
+
+    def on_gen_tb(self):
+        """根据顶层/当前模块的端口生成 testbench。"""
+        from compat.tb_gen import gen_from_file
+        if not self.project_root:
+            QMessageBox.information(self, "提示", t("msg_open_project_first"))
+            return
+        # 选模块：优先当前设置顶层，否则第一个
+        top = self._guess_top()
+        if not top:
+            QMessageBox.information(self, "提示", "没有模块")
+            return
+        # 找模块所在文件
+        import re
+        target = None
+        for f in sorted((self.project_root / "rtl").glob("*.v")):
+            txt = f.read_text(encoding="utf-8", errors="replace")
+            if re.search(rf"^\s*module\s+{re.escape(top)}\b", txt, re.M):
+                target = f
+                break
+        if not target:
+            QMessageBox.information(self, "提示", f"找不到模块 {top}")
+            return
+        try:
+            code = gen_from_file(str(target), top)
+        except Exception as e:
+            QMessageBox.warning(self, t("msg_gen_failed"), str(e))
+            return
+        tb_dir = self.project_root / "tb"
+        tb_dir.mkdir(exist_ok=True)
+        out = tb_dir / f"{top}_tb.v"
+        out.write_text(code, encoding="utf-8")
+        self.log.append(f"[tb] 已生成 {out}")
+        self._open_file(out)
+        self._refresh_tree()
+
+    def on_add_file(self):
+        """选文件复制到工程的 rtl/ 或 constrs/。"""
+        if not self.project_root:
+            QMessageBox.information(self, "提示", t("msg_open_project_first"))
+            return
+        files, _ = QFileDialog.getOpenFileNames(self, "加入文件", str(Path.home()),
+                                                "Verilog (*.v *.sv *.vh);;约束 (*.xdc);;所有文件 (*)")
+        if not files:
+            return
+        rtl_dir = self.project_root / "rtl"
+        cst_dir = self.project_root / "constrs"
+        rtl_dir.mkdir(exist_ok=True)
+        cst_dir.mkdir(exist_ok=True)
+        import shutil
+        for f in files:
+            src = Path(f)
+            dst = cst_dir / src.name if src.suffix == ".xdc" else rtl_dir / src.name
+            if dst.exists():
+                r = QMessageBox.question(self, "提示", f"{dst.name} " + t("msg_overwrite"))
+                if r != QMessageBox.Yes:
+                    continue
+            shutil.copy2(src, dst)
+            self.log.append(f"[工程] 加入 {dst.name}")
+        self._refresh_tree()
+        self._refresh_outline_project()
+
+    def on_remove_file(self):
+        """从工程移除选中的文件（移到 .trash/，不直接删）。"""
+        item = self.tree.currentItem()
+        if not item or not self.project_root:
+            return
+        parent = item.parent()
+        if not parent:
+            return
+        sub = parent.text(0)
+        if sub not in ("rtl", "constrs"):
+            return
+        src = self.project_root / sub / item.text(0)
+        if not src.exists():
+            return
+        r = QMessageBox.question(self, t("msg_remove_file"), f"Move {src.name} to .trash/?")
+        if r != QMessageBox.Yes:
+            return
+        import shutil
+        trash = self.project_root / ".trash"
+        trash.mkdir(exist_ok=True)
+        shutil.move(str(src), str(trash / src.name))
+        self.log.append(f"[工程] 移除 {src.name}")
+        self._refresh_tree()
+        self._refresh_outline_project()
+
+    def on_export_xpr(self):
+        """生成 Vivado 能打开的 .xpr。"""
+        from compat.xpr import write_xpr
+        if not self.project_root:
+            QMessageBox.information(self, "提示", t("msg_open_project_first"))
+            return
+        top = self._guess_top()
+        if not top:
+            QMessageBox.information(self, "提示", "先设置顶层模块")
+            return
+        try:
+            out = write_xpr(self.project_root, top)
+        except Exception as e:
+            QMessageBox.warning(self, t("msg_export_failed"), str(e))
+            return
+        self.log.append(f"[工程] 已导出 {out}")
+        self._refresh_tree()
+
+    def _refresh_outline(self, path: Path, text: str):
+        """按模块分组显示符号：module / input / output / wire / reg ..."""
+        from gui.symbols import parse_text
+        mods = parse_text(text, path)
+        self.outline.clear()
+        for ms in mods:
+            mod_node = QTreeWidgetItem([f"{ms.module}  ({ms.file})"])
+            self.outline.addTopLevelItem(mod_node)
+            groups = {}
+            for sym in ms.symbols:
+                if sym.kind == "module":
+                    continue
+                groups.setdefault(sym.kind, []).append(sym)
+            order = ("input", "output", "inout", "wire", "reg", "logic",
+                     "parameter", "localparam", "assign")
+            for kind in order:
+                if kind not in groups:
+                    continue
+                g = QTreeWidgetItem([kind])
+                mod_node.addChild(g)
+                for sym in groups[kind]:
+                    child = QTreeWidgetItem([sym.display()])
+                    child.setData(0, Qt.UserRole, sym.line)
+                    child.setToolTip(0, f"{sym.kind} {sym.display()}  行 {sym.line}")
+                    g.addChild(child)
+            mod_node.setExpanded(True)
+
+    def _refresh_outline_project(self):
+        """扫描整个工程的 rtl/ 下所有 .v，列出所有模块。"""
+        from gui.symbols import parse_file
+        self.outline.clear()
+        if not self.project_root:
+            return
+        rtl = self.project_root / "rtl"
+        if not rtl.exists():
+            return
+        # 先扫一遍，建立 模块名 -> 文件 映射
+        parsed = []
+        mod_to_file = {}
+        for f in sorted(rtl.glob("*.v")):
+            try:
+                mods = parse_file(f)
+            except Exception:
+                continue
+            parsed.append((f, mods))
+            for ms in mods:
+                mod_to_file[ms.module] = ms.file
+        # 修正 instance 的 source 指向模块本体所在文件
+        for f, mods in parsed:
+            for ms in mods:
+                for sym in ms.symbols:
+                    if sym.kind == "instance" and sym.name in mod_to_file:
+                        sym.source = mod_to_file[sym.name]
+                # 重新按新 source 构建
+            for ms in mods:
+                mod_node = QTreeWidgetItem([f"{ms.module}  ({ms.file})"])
+                self.outline.addTopLevelItem(mod_node)
+                groups = {}
+                for sym in ms.symbols:
+                    # module 自己的符号不显示（顶层节点已是模块名）
+                    if sym.kind == "module":
+                        continue
+                    groups.setdefault(sym.kind, []).append(sym)
+                order = ("instance", "input", "output", "inout", "wire", "reg", "logic",
+                         "parameter", "localparam", "assign")
+                for kind in order:
+                    if kind not in groups:
+                        continue
+                    g = QTreeWidgetItem([kind])
+                    mod_node.addChild(g)
+                    for sym in groups[kind]:
+                        child = QTreeWidgetItem([sym.display()])
+                        child.setData(0, Qt.UserRole, sym.line)
+                        child.setData(0, Qt.UserRole + 1, str(f))
+                        child.setToolTip(0, f"{sym.kind} {sym.display()}  行 {sym.line}")
+                        g.addChild(child)
+                # 默认折叠（工程大时太多）
+                mod_node.setExpanded(True)
+
+    @property
+    def editor(self):
+        w = self.tabs.currentWidget()
+        return w if isinstance(w, CodeEditor) else None
+
+    def _close_tab(self, index):
+        w = self.tabs.widget(index)
+        if w:
+            self.tabs.removeTab(index)
+            w.deleteLater()
+        self._on_tab_changed(self.tabs.currentIndex())
+
+    def _on_tab_changed(self, index):
+        w = self.tabs.widget(index)
+        if isinstance(w, CodeEditor) and w.file_path:
+            self.current_file = w.file_path
+            self._refresh_outline_project()
+
+    def _refresh_outline_from_editor(self):
+        # 始终用全工程视图（单文件会覆盖掉其他文件）
+        if self.project_root:
+            self._refresh_outline_project()
+        elif self.current_file:
+            self._refresh_outline(self.current_file, self.editor.toPlainText())
+
+    def on_outline_double(self, item, col):
+        line = item.data(0, Qt.UserRole)
+        if line is None:
+            return
+        fpath = item.data(0, Qt.UserRole + 1)
+        if fpath and (not self.current_file or str(self.current_file) != fpath):
+            p = Path(fpath)
+            if p.exists():
+                self._open_file(p)
+        cursor = self.editor.textCursor()
+        block = self.editor.document().findBlockByNumber(line - 1)
+        if block.isValid():
+            cursor.setPosition(block.position())
+            self.editor.setTextCursor(cursor)
+            self.editor.centerCursor()
+
+    # ---------- 构建/烧录 ----------
+    def _run_tool(self, cmd: list[str], label: str, cwd=None):
+        """运行外部工具，输出到日志。"""
+        self.log.append(f"[{label}] {' '.join(cmd)}")
+        self.proc = QProcess(self)
+        self.proc.setWorkingDirectory(str(cwd or self.project_root or ROOT))
+        env = os.environ.copy()
+        env["PATH"] = f"{TOOLS / '.toolchain' / 'oss-cad-suite' / 'bin'}:{env.get('PATH','')}"
+        env["PYTHONPATH"] = ":".join([str(ROOT/'.pylib'), str(ROOT/'prjxray'), env.get('PYTHONPATH','')])
+        env["CCACHE_DIR"] = str(TOOLS / '.ccache')
+        self.proc.setProcessEnvironment(_to_qenv(env))
+        self.proc.readyReadStandardOutput.connect(self._read_out)
+        self.proc.readyReadStandardError.connect(self._read_err)
+        self.proc.finished.connect(lambda c, s_: self.log.append(f"[{label}] 结束 code={c}"))
+        self.proc.start(cmd[0], cmd[1:])
+
+    def on_sim(self):
+        """仿真：编译整个工程，自动注入 $dumpfile 生成 VCD。"""
+        if not self.project_root:
+            QMessageBox.information(self, "提示", t("msg_open_project_first"))
+            return
+        srcs = sorted((self.project_root / "rtl").glob("*.v"))
+        tb_dir = self.project_root / "tb"
+        tb_srcs = sorted(tb_dir.glob("*.v")) if tb_dir.exists() else []
+        if not tb_srcs:
+            QMessageBox.information(self, "提示",
+                "没有 testbench。请在工程里建 tb/ 目录放 testbench 文件。")
+            return
+        if not srcs:
+            QMessageBox.information(self, "提示", t("msg_no_rtl"))
+            return
+        all_srcs = srcs + tb_srcs
+
+        # 自动注入 VCD dump：给第一个 tb 复制一份加 $dumpfile/$dumpvars
+        work_dir = self.project_root / ".sim"
+        work_dir.mkdir(exist_ok=True)
+        patched = []
+        for tb in tb_srcs:
+            txt = tb.read_text(encoding="utf-8", errors="replace")
+            if "$dumpfile" in txt or "$dumpvars" in txt:
+                patched.append(str(tb))
+                continue
+            # 注入：在 initial begin 后插入 dump
+            if "initial begin" in txt:
+                idx = txt.find("initial begin") + len("initial begin")
+                inject = f'\n        $dumpfile("{self.project_root}/wave.vcd");\n        $dumpvars(0, {tb.stem});'
+                txt = txt[:idx] + inject + txt[idx:]
+            else:
+                txt = txt.replace("endmodule", f'initial begin\n  $dumpfile("{self.project_root}/wave.vcd");\n  $dumpvars(0, {tb.stem});\nend\nendmodule', 1)
+            out_tb = work_dir / tb.name
+            out_tb.write_text(txt, encoding="utf-8")
+            patched.append(str(out_tb))
+
+        out = str(self.project_root / ".sim" / "sim_out.vvp")
+        files = " ".join(str(p) for p in srcs) + " " + " ".join(patched)
+        vcd = self.project_root / "wave.vcd"
+        cmd = ["bash", "-c",
+               f"iverilog -g2012 -o {out} {files} && cd {self.project_root} && vvp {out} && "
+               f"ls -lh {vcd} 2>/dev/null || true"]
+        self._run_tool(cmd, "仿真", cwd=self.project_root)
+
+    def _check_toolchain(self):
+        """启动时检测工具链，缺失时提示。"""
+        from compat.toolcheck import check, summary
+        results = check(TOOLS)
+        if all(r.ok for r in results):
+            self.log.append(f"[工具链] 就绪（{TOOLS}）")
+            return
+        text = summary(results)
+        self.log.append("[工具链] 有缺失")
+        self.log.append(text)
+
+        # 弹窗提示
+        from PySide6.QtWidgets import QDialog, QVBoxLayout, QTextBrowser, QPushButton, QHBoxLayout
+        dlg = QDialog(self)
+        dlg.setWindowTitle(t("dlg_toolchain_missing"))
+        dlg.resize(700, 500)
+        v = QVBoxLayout(dlg)
+        tb = QTextBrowser()
+        tb.setPlainText(text + f"\n\n工具链目录: {TOOLS}")
+        v.addWidget(tb)
+        h = QHBoxLayout()
+        btn_dl = QPushButton(t("btn_download"))
+        btn_dl.clicked.connect(self._on_download_tools)
+        h.addWidget(btn_dl)
+        btn_ok = QPushButton(t("btn_ok"))
+        btn_ok.clicked.connect(dlg.accept)
+        h.addWidget(btn_ok)
+        v.addLayout(h)
+        dlg.show()
+
+    def _on_download_tools(self):
+        """一键下载 oss-cad-suite（主要的工具集合）。"""
+        from PySide6.QtWidgets import QMessageBox
+        QMessageBox.information(self, "下载",
+            "工具链比较大（几百 MB），建议手动配置：\n\n"
+            "1. 下载 oss-cad-suite:\n"
+            "   https://github.com/YosysHQ/oss-cad-suite-build/releases\n\n"
+            "2. 放到 tools/.toolchain/ 下\n\n"
+            "3. 或者设置环境变量 FPGA_COMPAT_TOOLS 指向已有工具链目录")
+
+    def on_set_lang(self, lang: str):
+        """切换语言：更新所有 action 文本 + 重建菜单。"""
+        set_lang(lang)
+        # 1. 更新所有 action 文本
+        for act, key in getattr(self, "_act_keys", {}).items():
+            act.setText(t(key))
+        # 2. 重建菜单（标题会变）
+        self.menuBar().clear()
+        self._build_menu()
+        self._rebuild_inner_menu()
+        self.log.append(log_pair("log_ready"))
+
+    def _rebuild_inner_menu(self):
+        if not hasattr(self, "inner_menu"):
+            return
+        self.inner_menu.clear()
+        mf = self.inner_menu.addMenu("📄 " + ("文件" if current_lang() == "zh" else "File"))
+        mf.addActions([self.act_new_file, self.act_open_file, self.act_save])
+        mp = self.inner_menu.addMenu("📁 " + ("工程" if current_lang() == "zh" else "Project"))
+        mp.addActions([self.act_new, self.act_open, self.act_add_file, self.act_rm_file,
+                       self.act_gen_tb, self.act_top, self.act_ip, self.act_xpr])
+        mi = self.inner_menu.addMenu("⚙️ " + ("实现" if current_lang() == "zh" else "Implementation"))
+        mi.addActions([self.act_check, self.act_sim, self.act_wave, self.act_synth,
+                       self.act_bit, self.act_report, self.act_build, self.act_flash])
+
+    HELP_ZH = """# FPGA Compat 使用说明
+
+## 快速开始
+1. 打开工程：工程 → 打开工程，选一个 .xpr 文件
+2. 编辑代码：双击左侧工程树的文件，或 文件 → 打开文件
+3. 仿真：实现 → 仿真（需要 tb/ 目录里有 testbench）
+4. 看波形：实现 → 波形查看器（用 GTKWave 打开 .vcd）
+5. 综合：实现 → 综合
+6. 生成 bit：实现 → 生成 bit
+7. 烧录：实现 → 烧录，选 .bit 文件
+
+## 工程结构
+    <工程目录>/
+    ├── <工程名>.xpr          Vivado 工程文件
+    ├── rtl/                  Verilog 源码
+    ├── constrs/              约束文件（.xdc）
+    ├── tb/                   testbench
+    └── .fpga-compat.json     本工具配置（Vivado 忽略）
+
+## IP 配置
+工程 → IP 配置，支持：
+- BRAM（单口/简单双口/真双口/ROM）
+- FIFO（同步/异步）
+- 时钟分频
+- 按键防抖
+- 时钟使能（ce）
+
+生成的模块是纯 Verilog，Vivado 和开源工具链都能综合。
+
+## 语法检查
+- 自动：停止打字 600ms 后自动检查，错误行有红色波浪线
+- 悬停：鼠标移到错误行显示错误信息
+- 手动：实现 → 检查语法（F6）
+
+## 快捷键
+| 快捷键 | 功能 |
+|---|---|
+| Ctrl+N | 新建工程 |
+| Ctrl+O | 打开工程 |
+| Ctrl+Shift+N | 新建文件 |
+| Ctrl+Shift+O | 打开文件 |
+| Ctrl+S | 保存 |
+| F6 | 检查语法 |
+| F5 | 仿真 |
+| Ctrl+F7 | 综合 |
+| Ctrl+B | 生成 bit |
+
+## 导出给 Vivado
+工程 → 导出 .xpr（给 Vivado），生成标准 Vivado 工程文件。
+
+本工具只支持 Nexys A7-100T（xc7a100tcsg324-1）。
+
+## 命令行
+    python3 -m compat.cli scan <工程目录>     # 扫描 IP
+    python3 -m compat.cli detect              # 探测板子
+    python3 -m compat.cli flash <bit>         # 烧录
+    python3 -m compat.cli build <工程目录>    # 完整构建
+"""
+
+    HELP_EN = """# FPGA Compat User Guide
+
+## Quick Start
+1. Open project: Project -> Open Project, select a .xpr file
+2. Edit code: double-click files in the project tree
+3. Simulate: Implementation -> Simulate (requires a testbench in tb/)
+4. View waveform: Implementation -> Waveform Viewer (GTKWave)
+5. Synthesize: Implementation -> Synthesize
+6. Generate bitstream: Implementation -> Generate Bitstream
+7. Program: Implementation -> Program, select a .bit file
+
+## Project Structure
+    <project dir>/
+    |-- <name>.xpr           Vivado project file
+    |-- rtl/                 Verilog sources
+    |-- constrs/             Constraints (.xdc)
+    |-- tb/                  Testbenches
+    `-- .fpga-compat.json    Tool config (ignored by Vivado)
+
+## IP Configuration
+Project -> IP Configuration supports:
+- BRAM (single/simple-dual/true-dual/ROM)
+- FIFO (sync/async)
+- Clock divider
+- Debouncer
+- Clock enable (ce)
+
+Generated modules are plain Verilog, usable in both Vivado and the open toolchain.
+
+## Syntax Check
+- Auto: 600ms after typing stops, red wavy underline on error lines
+- Hover: move mouse to error line to see the message
+- Manual: Implementation -> Check Syntax (F6)
+
+## Shortcuts
+| Key | Action |
+|---|---|
+| Ctrl+N | New project |
+| Ctrl+O | Open project |
+| Ctrl+Shift+N | New file |
+| Ctrl+Shift+O | Open file |
+| Ctrl+S | Save |
+| F6 | Check syntax |
+| F5 | Simulate |
+| Ctrl+F7 | Synthesize |
+| Ctrl+B | Generate bitstream |
+
+## Export to Vivado
+Project -> Export .xpr (for Vivado) generates a standard Vivado project.
+
+Only Nexys A7-100T (xc7a100tcsg324-1) is supported.
+
+## Command Line
+    python3 -m compat.cli scan <project>     # scan IPs
+    python3 -m compat.cli detect             # detect board
+    python3 -m compat.cli flash <bit>        # program
+    python3 -m compat.cli build <project>    # full build
+"""
+
+    def on_help(self):
+        """使用说明（跟随语言）。"""
+        text = self.HELP_ZH if current_lang() == "zh" else self.HELP_EN
+        from PySide6.QtWidgets import QDialog, QVBoxLayout, QTextBrowser, QPushButton
+        dlg = QDialog(self)
+        dlg.setWindowTitle(t("dlg_help"))
+        dlg.resize(750, 650)
+        v = QVBoxLayout(dlg)
+        tb = QTextBrowser()
+        tb.setMarkdown(text)
+        v.addWidget(tb)
+        btn = QPushButton(t("btn_close"))
+        btn.clicked.connect(dlg.accept)
+        v.addWidget(btn)
+        dlg.show()
+
+    def on_wave(self):
+        """用 GTKWave 打开波形（专业查看器）。"""
+        if not self.project_root:
+            QMessageBox.information(self, "提示", t("msg_open_project_first"))
+            return
+        vcds = sorted(self.project_root.glob("*.vcd")) or sorted(self.project_root.glob("**/*.vcd"))
+        if not vcds:
+            QMessageBox.information(self, "提示", t("msg_no_vcd"))
+            return
+        vcd = vcds[-1]
+        gtkwave = TOOLS / ".toolchain" / "oss-cad-suite" / "bin" / "gtkwave"
+        if gtkwave.exists():
+            import subprocess
+            self.log.append(f"[波形] GTKWave 打开 {vcd.name}")
+            subprocess.Popen([str(gtkwave), str(vcd)])
+        else:
+            from gui.wave import WaveDialog
+            dlg = WaveDialog(self, vcd)
+            dlg.exec()
+
+    def on_report(self):
+        """显示资源/时序报告（独立对话框，可关闭）。"""
+        from compat.report import parse_nextpnr_report, format_report
+        if not self.project_root:
+            QMessageBox.information(self, "提示", t("msg_open_project_first"))
+            return
+        rpts = sorted(self.project_root.glob("*.rpt"))
+        if not rpts:
+            QMessageBox.information(self, "提示", t("msg_no_rpt"))
+            return
+        rep = parse_nextpnr_report(rpts[-1])
+        text = format_report(rep)
+        self.log.append(f"[报告] {rpts[-1].name}")
+        self.log.append(text)
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("资源/时序报告")
+        dlg.resize(700, 500)
+        v = QVBoxLayout(dlg)
+        tb = QTextBrowser()
+        tb.setPlainText(text)
+        v.addWidget(tb)
+        btn = QPushButton("关闭")
+        btn.clicked.connect(dlg.accept)
+        v.addWidget(btn)
+        dlg.show()
+
+    def on_synth(self):
+        """综合：调 build.sh 或直接跑 yosys。"""
+        if not self.project_root:
+            QMessageBox.information(self, "提示", t("msg_open_project_first"))
+            return
+        top = self._guess_top()
+        if not top:
+            QMessageBox.information(self, "提示", "找不到顶层模块（rtl/ 下没有 .v）")
+            return
+        rtl = sorted((self.project_root / "rtl").glob("*.v"))
+        if not rtl:
+            QMessageBox.information(self, "提示", "rtl/ 目录为空")
+            return
+        files = " ".join(str(p) for p in rtl)
+        cmd = ["bash", "-c",
+               f"yosys -p 'read_verilog -sv {files}; synth_xilinx -family xc7 -top {top} -json {top}.json'"]
+        self._run_tool(cmd, "综合")
+
+    def on_genbit(self):
+        """生成 bit：完整流程（内联，不依赖 build.sh）。"""
+        if not self.project_root:
+            QMessageBox.information(self, "提示", t("msg_open_project_first"))
+            return
+        top = self._guess_top()
+        if not top:
+            QMessageBox.information(self, "提示", "找不到顶层模块")
+            return
+        rtl_dir = self.project_root / "rtl"
+        rtl = sorted(rtl_dir.glob("*.v"))
+        if not rtl:
+            QMessageBox.information(self, "提示", "rtl/ 为空")
+            return
+        xdc = None
+        for cand in (self.project_root / "constrs", self.project_root):
+            if cand.exists():
+                xs = sorted(cand.glob("*.xdc"))
+                if xs:
+                    xdc = xs[0]
+                    break
+        if not xdc:
+            QMessageBox.information(self, "提示", "找不到 .xdc 约束文件（放在 constrs/ 下）")
+            return
+
+        from compat.config import get as _cfg
+        DEV = _cfg("device"); FAM = _cfg("prjxray_family")
+        root = TOOLS
+        files = " ".join(str(p) for p in rtl)
+        proj = self.project_root
+        script = f"""
+set -e
+cd '{proj}'
+export PATH="{root}/.toolchain/oss-cad-suite/bin:$PATH"
+export PYTHONPATH="{root}/.pylib:{root}/prjxray:$PYTHONPATH"
+export CCACHE_DIR="{root}/.ccache"
+
+echo "=== [1/5] Yosys 综合 ==="
+yosys -p "read_verilog -sv {files}; synth_xilinx -family xc7 -top {top} -json {top}.json" 2>&1 | tail -3
+
+echo "=== [2/5] nextpnr 布局布线 ==="
+{root}/nextpnr/build/nextpnr-himbaechel --device xc7a100tcsg324-1 \
+    --json {top}.json --vopt xdc={xdc} --vopt fasm={top}.fasm --report {top}.rpt 2>&1 | grep -E "Max frequency|error" | tail -3
+
+echo "=== [3/5] FASM -> frames ==="
+python3 {root}/prjxray/utils/fasm2frames.py --db-root {root}/prjxray-db/artix7 \
+    --part {DEV} {top}.fasm {top}.frames 2>&1 | tail -1
+
+echo "=== [4/5] frames -> bit ==="
+{root}/prjxray/build/tools/xc7frames2bit \
+    --part_file {root}/prjxray-db/{FAM}/{DEV}/part.yaml \
+    --frm_file {top}.frames --output_file {top}.bit 2>&1 | tail -1
+
+echo "=== [5/5] 修 bit 头部（补 part 名）==="
+python3 - <<'PYEOF'
+import struct
+p = "{top}.bit"
+d = bytearray(open(p, "rb").read())
+i = 13
+lenA = struct.unpack(">H", d[i+1:i+3])[0]
+i2 = i + 3 + lenA
+if d[i2] == 0x62:
+    lenB = struct.unpack(">H", d[i2+1:i2+3])[0]
+    datB = b"7a100tcsg324" + bytes([0])
+    d = d[:i2] + bytes([0x62]) + struct.pack(">H", len(datB)) + datB + d[i2+3+lenB:]
+    open(p, "wb").write(d)
+    print("bit 头部已修复")
+PYEOF
+
+echo "=== 完成: {top}.bit ==="
+ls -lh {top}.bit
+"""
+        self._run_tool(["bash", "-c", script], "生成bit")
+
+    def on_set_top(self):
+        """让用户从工程里所有模块中选顶层。"""
+        from PySide6.QtWidgets import QInputDialog
+        import re
+        if not self.project_root:
+            QMessageBox.information(self, "提示", t("msg_open_project_first"))
+            return
+        mods = []
+        for f in sorted((self.project_root / "rtl").glob("*.v")):
+            txt = f.read_text(encoding="utf-8", errors="replace")
+            for m in re.finditer(r"^\s*module\s+(\w+)", txt, re.M):
+                mods.append(m.group(1))
+        if not mods:
+            QMessageBox.information(self, "提示", t("msg_no_project_modules"))
+            return
+        cur = self.top_module or (self._guess_top() or mods[0])
+        idx = mods.index(cur) if cur in mods else 0
+        name, ok = QInputDialog.getItem(self, "设置顶层",
+                                        "选择顶层模块：", mods, idx, False)
+        if ok and name:
+            self.top_module = name
+            self.log.append(f"[工程] 顶层 = {self.top_module}")
+            if self.project_config:
+                self.project_config.top = name
+                from compat.project import save as _save_cfg
+                _save_cfg(self.project_config)
+            # 写回 .xpr（如果有）
+            xprs = list(self.project_root.glob("*.xpr"))
+            if xprs:
+                from compat.xpr import write_xpr
+                write_xpr(self.project_root, self.top_module)
+                self.log.append(f"[工程] 已更新 {xprs[0].name}")
+
+    def _guess_top(self) -> str | None:
+        """优先用户指定的，否则取 rtl/ 里第一个模块名。"""
+        import re
+        if self.top_module:
+            return self.top_module
+        if not self.project_root:
+            return None
+        rtl = self.project_root / "rtl"
+        if not rtl.exists():
+            return None
+        for f in sorted(rtl.glob("*.v")):
+            txt = f.read_text(encoding="utf-8", errors="replace")
+            m = re.search(r"^\s*module\s+(\w+)", txt, re.M)
+            if m:
+                return m.group(1)
+        return None
+
+    def on_build(self):
+        if not self.project_root:
+            QMessageBox.information(self, "提示", t("msg_open_project_first"))
+            return
+        self.log.append("[构建] 开始...")
+        self.statusBar().showMessage("构建中...")
+        self.act_build.setEnabled(False)
+
+        self.proc = QProcess(self)
+        self.proc.setWorkingDirectory(str(self.project_root))
+        env = os.environ.copy()
+        env["PATH"] = f"{TOOLS / '.toolchain' / 'oss-cad-suite' / 'bin'}:{env.get('PATH','')}"
+        env["PYTHONPATH"] = ":".join([str(ROOT / '.pylib'), str(ROOT / 'prjxray'), env.get('PYTHONPATH','')])
+        self.proc.setProcessEnvironment(_to_qenv(env))
+        self.proc.readyReadStandardOutput.connect(self._read_out)
+        self.proc.readyReadStandardError.connect(self._read_err)
+        self.proc.finished.connect(self._build_done)
+        self.proc.start("bash", ["-c", "./build.sh 2>&1 || true"])
+
+    def _read_out(self):
+        data = bytes(self.proc.readAllStandardOutput()).decode("utf-8", "replace")
+        if data:
+            self.log.append(data.rstrip())
+
+    def _read_err(self):
+        data = bytes(self.proc.readAllStandardError()).decode("utf-8", "replace")
+        if data:
+            self.log.append("[stderr] " + data.rstrip())
+
+    def _build_done(self, code, status):
+        self.act_build.setEnabled(True)
+        self.statusBar().showMessage(f"构建结束 (code={code})")
+        self.log.append(f"[构建] 结束，退出码 {code}")
+
+    def on_flash(self):
+        """烧录：选 bit → 擦除 + 烧录（单流程）→ 报错。"""
+        if getattr(self, "_flashing", False):
+            QMessageBox.information(self, "提示", t("msg_flash_running"))
+            return
+        start_dir = str(self.project_root) if self.project_root else str(Path.home())
+        bit, _ = QFileDialog.getOpenFileName(self, "选择 bit 文件", start_dir, "Bitstream (*.bit);;所有文件 (*)")
+        if not bit:
+            return
+
+        from compat.config import get as _cfg
+        board = _cfg("board")
+        env = os.environ.copy()
+        env["PATH"] = f"{TOOLS / '.toolchain' / 'oss-cad-suite' / 'bin'}:{env.get('PATH','')}"
+
+        self._flashing = True
+        self.act_flash.setEnabled(False)
+        self.log.append(f"[烧录] {Path(bit).name}：擦除 + 烧录...")
+
+        # 默认只烧 SRAM（快）；用户明确要求擦 flash 时才加 --bulk-erase
+        from PySide6.QtWidgets import QMessageBox
+        erase = QMessageBox.question(self, "烧录方式",
+                                     "是否先擦除 SPI flash？（慢，通常不需要）\n\n"
+                                     "选 No：只烧 SRAM（快，断电丢失）\n"
+                                     "选 Yes：先擦 flash 再烧（慢，持久）",
+                                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if erase == QMessageBox.Yes:
+            shell = (
+                f"openFPGALoader -b {board} --bulk-erase 2>&1 || echo '(擦除失败，继续)'; "
+                f"echo '--- 烧录 ---'; openFPGALoader -b {board} '{bit}' 2>&1"
+            )
+            self.log.append("[烧录] 先擦除 flash（慢）")
+        else:
+            shell = f"openFPGALoader -b {board} '{bit}' 2>&1"
+            self.log.append("[烧录] 只烧 SRAM（快）")
+        p = QProcess(self)
+        p.setProcessEnvironment(_to_qenv(env))
+        p.readyReadStandardOutput.connect(lambda: self.log.append(
+            bytes(p.readAllStandardOutput()).decode('utf-8', 'replace').rstrip()))
+        p.readyReadStandardError.connect(lambda: self.log.append(
+            "[stderr] " + bytes(p.readAllStandardError()).decode('utf-8', 'replace').rstrip()))
+        p.finished.connect(self._flash_done)
+        self._flash_proc = p
+        p.start("bash", ["-c", shell])
+
+    def _flash_done(self, code, status):
+        self._flashing = False
+        self.act_flash.setEnabled(True)
+        if code != 0:
+            self.log.append(f"[烧录] 失败 code={code}")
+            QMessageBox.critical(self, t("msg_flash_failed"), f"openFPGALoader exit {code}")
+        else:
+            self.log.append("[烧录] 完成（可以继续烧下一个）")
+            self.statusBar().showMessage("烧录完成")
+
+    def _on_log_link(self, url):
+        """日志里点 文件:行号 跳转。"""
+        s_ = url.toString()
+        if not s_.startswith("file://"):
+            return
+        path, _, line = s_[len("file://"):].partition(":")
+        p = Path(path)
+        try:
+            line_no = int(line) if line else 1
+        except ValueError:
+            line_no = 1
+        if not p.exists():
+            return
+        self._open_file(p)
+        ed = self.editor
+        if ed:
+            block = ed.document().findBlockByNumber(line_no - 1)
+            if block.isValid():
+                cur = ed.textCursor()
+                cur.setPosition(block.position())
+                ed.setTextCursor(cur)
+                ed.centerCursor()
+                ed.setFocus()
+
+    def _log_file_link(self, path: Path, line: int = 0, msg: str = ""):
+        """输出可点击的 文件:行 日志。"""
+        href = f"file://{path}:{line}"
+        name = path.name
+        self.log.append(f'<a href="{href}">{name}:{line}</a> {msg}')
+
+    def on_check_syntax(self):
+        from gui.syntax import check_file
+        if not self.current_file:
+            # 检查当前编辑器内容（未保存的文件）
+            QMessageBox.information(self, "提示", "先打开或保存一个文件")
+            return
+        errs = check_file(self.current_file, ROOT)
+        if not errs:
+            self.log.append(f"[语法] {self.current_file.name}: 通过")
+            self.statusBar().showMessage("语法检查通过")
+            return
+        self.log.append(f"[语法] {self.current_file.name}: {len(errs)} 个问题")
+        for e in errs[:20]:
+            self.log.append(f"  行 {e['line']}: {e['msg']}")
+        self.statusBar().showMessage(f"语法检查: {len(errs)} 个问题")
+
+    def on_ip(self):
+        from gui.ip_dialog import IpDialog
+        dlg = IpDialog(self, self.project_root)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        code = dlg.generated_code()
+        name = dlg.generated_name()
+        if not code.strip():
+            return
+        if self.project_root:
+            ip_dir = self.project_root / "rtl"
+            ip_dir.mkdir(exist_ok=True)
+            out = ip_dir / f"{name}.v"
+        else:
+            out, _ = QFileDialog.getSaveFileName(self, "保存 IP 模块", f"{name}.v", "Verilog (*.v)")
+            if not out:
+                return
+            out = Path(out)
+        out.write_text(code, encoding="utf-8")
+        self._open_file(out)
+        self._refresh_tree()
+        self.log.append(f"[IP] 已生成 {out}")
+
+
+def _to_qenv(env: dict):
+    from PySide6.QtCore import QProcessEnvironment
+    qe = QProcessEnvironment()
+    for k, v in env.items():
+        qe.insert(k, v)
+    return qe
+
+
+def main():
+    app = QApplication(sys.argv)
+    w = MainWindow()
+    w.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

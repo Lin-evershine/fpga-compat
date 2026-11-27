@@ -144,15 +144,15 @@ Verilog/XDC  →  Yosys 综合  →  nextpnr 布局布线  →  prjxray 出 bit 
 
 > **⚠️ 如果提示「已损坏，无法打开」**
 >
-> 这是 macOS 的 Gatekeeper 拦截（应用未经过 Apple 公证，不是真的损坏）。解决：
+> 这是 macOS 的 Gatekeeper 拦截（应用未经过 Apple 公证，不是真的损坏）。
+>
+> **先把 App 拖到「应用程序」文件夹**，然后打开终端执行：
 >
 > ```bash
-> xattr -cr "/Applications/FPGA Compat.app"
+> sudo xattr -cr "/Applications/FPGA Compat.app"
 > ```
 >
-> 或者：**右键 → 打开**（不是双击），弹窗里点「打开」。
->
-> 之后就能正常双击运行了。
+> 输入密码后，就能正常双击运行了。
 
 ### 新建工程
 

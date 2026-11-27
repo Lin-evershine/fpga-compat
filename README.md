@@ -44,10 +44,18 @@ Two separate things:
 - Button debouncer
 - Clock enable
 
-**Replacing existing Vivado IPs** (right-click a `.xci` → generate equivalent `.v`):
-- **Only `blk_mem_gen` (RAM/ROM) is supported**
-- `.coe` / `.mif` init files are converted to `.hex` automatically
-- FIFO, clock, and other IP types are **not** auto-replaced
+**Replacing existing Vivado IPs** (right-click a `.xci` → generate equivalent `.v`,
+or let the tool do it automatically before synthesis/bitstream):
+
+| Vivado IP | Support | Notes |
+|---|---|---|
+| `blk_mem_gen` (RAM/ROM) | ✅ Full | `.coe` / `.mif` converted to `.hex` automatically |
+| `clk_wiz` (clock wizard) | ✅ Frequency-accurate | Integer division → counter; non-integer → `MMCME2_BASE` primitive. Phase/duty cycle not supported |
+| `fifo_generator` (FIFO) | ✅ Core function | Sync/async (gray-code CDC), FWFT. Missing `almost_full` / `prog_full` / `wr_ack` flags |
+| Others (AXI/DDR/PCIe...) | ❌ | Not supported |
+
+**Auto-replacement**: before synthesis or bitstream generation, the tool checks for
+un-replaced `.xci` files and offers "stop" or "replace all".
 
 ### Build & verify
 - Simulation (Icarus Verilog, auto VCD)
@@ -137,7 +145,7 @@ The exported `.xpr` has been successfully opened, synthesized and bitstream-gene
 
 1. **Only Nexys A7-100T** verified.
 2. **No VHDL** (needs GHDL plugin).
-3. **Existing IP replacement only covers RAM/ROM** (`blk_mem_gen`). FIFO, clock wizard, and other IP types cannot be auto-replaced — the GUI can only *create* new FIFO/clock/debounce modules, not convert existing `.xci` files of those types. AXI/DDR/PCIe are unsupported entirely.
+3. **Automatic IP replacement covers RAM/ROM, `clk_wiz`, and `fifo_generator` only.** AXI, DDR, PCIe, and other complex IPs cannot be replaced. `clk_wiz` uses a counter for integer division and an `MMCME2_BASE` primitive otherwise (no phase/duty-cycle support). FIFO replacement omits `almost_full` / `prog_full` / `wr_ack` flags.
 4. **~70% more LUTs** than Vivado.
 5. **High-speed designs untested** (up to ~100 MHz only).
 6. **Limited multi-clock constraint support**.

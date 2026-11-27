@@ -42,10 +42,17 @@
 - 按键防抖
 - 时钟使能信号
 
-**替换已有 Vivado IP**（右键 `.xci` → 生成等价 `.v`）：
-- **只支持 `blk_mem_gen`（RAM/ROM）**
-- `.coe` / `.mif` 初始化文件自动转成 `.hex`
-- FIFO、时钟等其他 IP 类型**不能**自动替换
+**替换已有 Vivado IP**（右键 `.xci` → 生成等价 `.v`，或在综合/生成 bit 前自动检查）：
+
+| Vivado IP | 支持 | 说明 |
+|---|---|---|
+| `blk_mem_gen`（RAM/ROM） | ✅ 完整 | `.coe` / `.mif` 自动转 `.hex` |
+| `clk_wiz`（时钟向导） | ✅ 频率准确 | 整数分频 → 计数器；非整数 → `MMCME2_BASE` 原语。**不支持相位/占空比设置** |
+| `fifo_generator`（FIFO） | ✅ 核心功能 | 同步/异步（格雷码跨时钟域）、FWFT。**缺 `almost_full` / `prog_full` / `wr_ack` 等标志** |
+| 其他（AXI/DDR/PCIe...） | ❌ | 不支持 |
+
+**自动替换**：点「综合」或「生成 bit」时，如果发现有可替换但还没生成 `.v` 的 IP，
+会弹窗提示，可选择「停止」或「一键替换全部」。
 
 ### 构建与验证
 - 仿真（Icarus Verilog，自动生成 VCD）
@@ -142,7 +149,7 @@ Vivado 兼容层做三件事：
 
 1. **只支持 Nexys A7-100T**。其他板子需要修改 `device`/`part`/`board` 配置，且未验证。
 2. **不支持 VHDL**。Yosys 需要 GHDL 插件，未集成。
-3. **已有 IP 的自动替换只支持 RAM/ROM**（`blk_mem_gen`）。FIFO、时钟向导等其他类型的 `.xci` 无法自动转换——GUI 只能**新建** FIFO/时钟/防抖模块，不能把已有工程里的这些 IP 换掉。AXI、DDR、PCIe 完全不支持。
+3. **已有 IP 的自动替换只覆盖 RAM/ROM、`clk_wiz`、`fifo_generator`**。AXI、DDR、PCIe 等复杂 IP 无法替换。`clk_wiz` 的整数分频用计数器实现，非整数用 MMCM 原语（不支持相位/占空比配置）；FIFO 替换缺少 `almost_full` / `prog_full` / `wr_ack` 等标志。
 4. **资源占用比 Vivado 高约 70%**（LUT），时序余量更小。
 5. **高速设计未验证**。目前最高只测过 100MHz 左右的时钟。
 6. **多时钟域约束支持有限**。XDC 只处理基本的引脚约束和时钟定义。

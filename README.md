@@ -1,192 +1,222 @@
 # FPGA Compat
 
-**一个能在 macOS 上跑的开源 FPGA 开发工具，兼容 Nexys A7-100T，界面类似 Vivado。**
-
-不用装 Vivado，不用买 Windows 电脑，从写代码到烧板子，一个 App 全搞定。
+在 macOS 上使用开源工具链开发 FPGA 的图形化工具，兼容 Nexys A7-100T，支持与 Vivado 工程互转。
 
 ---
 
-## 为什么需要它
+## 这是什么
 
-现在学数字逻辑、做 FPGA 实验，几乎都要求用 Vivado。但 Vivado：
+一个把 Yosys、nextpnr、Project X-Ray 等开源 FPGA 工具串联起来的 GUI，主要目的是解决两个问题：
 
-- **只支持 Windows 和 Linux**，Mac 用户要么装虚拟机（卡），要么借电脑（麻烦）
-- **安装包 20GB+**，装完占 50GB 硬盘
-- **启动慢、综合慢**，一个小工程综合要几分钟
-- **命令行和图形界面割裂**，想写脚本自动化很麻烦
+1. macOS 上没有可用的 Vivado，开源工具链全是命令行，上手成本高
+2. 已有的 Vivado 工程难以迁移到开源工具链（IP 核不兼容）
 
-而开源工具链（Yosys + nextpnr + prjxray）其实早就存在，但：
-
-- **全是命令行**，学生上手门槛高
-- **和 Vivado 工程不兼容**，没法直接迁移
-- **缺 IP 核**，Vivado 的 BRAM/时钟模块用不了
-
-**FPGA Compat 解决的就是这三件事**：把开源工具链包成 GUI、兼容 Vivado 工程、自动替换 IP 核。
+目前**仅验证了 Nexys A7-100T**（xc7a100tcsg324-1）。其他 Xilinx 7 系列板子理论上可以通过改配置使用，但未测试。
 
 ---
 
-## 核心链路
+## 功能
+
+### 编辑
+- Verilog 语法高亮、行号、自动缩进
+- 语法检查（保存时/停止输入 600ms 后自动触发，错误行红色波浪线，悬停显示错误）
+- 符号索引（按模块分组，显示位宽、数组、来源文件，双击跳转）
+- 自动补全（Verilog 关键字 + 工程内模块名/信号名）
+- 多标签页
+
+### 工程管理
+- 新建/打开工程
+- 加入/移除文件
+- 设置顶层模块
+- 打开 Vivado 的 `.xpr` 文件
+- 导出 Vivado 兼容的 `.xpr`
+
+### IP 配置
+图形化生成，输出纯 Verilog：
+- BRAM（单口、简单双口、真双口、ROM）
+- FIFO（同步、异步）
+- 时钟分频
+- 按键防抖
+- 时钟使能信号
+
+### 构建与验证
+- 仿真（Icarus Verilog，自动生成 VCD）
+- 波形查看（调用 GTKWave）
+- 综合（Yosys）
+- 生成 bitstream（nextpnr + Project X-Ray）
+- 烧录（openFPGALoader）
+- 资源/时序报告
+
+### 其他
+- 中英文界面切换
+- 命令行工具（`compat.cli`）
+- 启动时自动检测工具链
+
+---
+
+## 原理
+
+整体链路：
 
 ```
-Verilog/XDC  →  Yosys 综合  →  nextpnr 布局布线  →  prjxray 出 bit  →  openFPGALoader 烧录
+Verilog + XDC
+    │
+    ▼
+  Yosys 综合  ──────────►  网表 (.json)
+    │
+    ▼
+  nextpnr 布局布线  ────►  FASM
+    │
+    ▼
+  prjxray fasm2frames  ─►  配置帧
+    │
+    ▼
+  xc7frames2bit  ──────►  .bit
+    │
+    ▼
+  openFPGALoader  ─────►  开发板
 ```
 
-| 环节 | 工具 | 说明 |
+Vivado 兼容层做三件事：
+
+1. **解析 `.xci`**（Vivado IP 配置文件），提取 BRAM 的位宽/深度/读延迟等参数
+2. **生成纯 Verilog 模块**替代 Vivado IP（Vivado 和开源工具链都能综合）
+3. **生成 `.xpr`**（Vivado 工程文件），让工程能被 Vivado 直接打开
+
+---
+
+## 与 Vivado 的对比
+
+以下数据来自实际测试（lab10 流水线 CPU 工程）：
+
+### 速度
+
+| 操作 | Vivado 2020.2 | 本项目 |
 |---|---|---|
-| 综合 | **Yosys** | 开源综合器，5-10 秒出结果 |
-| 布局布线 | **nextpnr-himbaechel** | openXC7 的 Xilinx 7 系列后端 |
-| 生成 bitstream | **prjxray** | Project X-Ray 的 bitstream 工具 |
-| 烧录 | **openFPGALoader** | 支持 Digilent JTAG |
-| 仿真 | **Icarus Verilog** | 编译 + 仿真，自动生成 VCD |
-| 波形 | **GTKWave** | 专业波形查看器 |
+| 综合（小型设计） | 2-5 分钟 | 5-10 秒 |
+| 综合（流水线 CPU） | 约 5 分钟 | 约 1 分钟 |
+| 布局布线 | 5-10 分钟 | 2-4 分钟 |
+| 应用启动 | 30 秒+ | 约 2 秒 |
 
-全部工具已打包进 App，**开箱即用**。
+**快的原因**：开源工具链的优化程度比 Vivado 低。代价见下一节。
 
----
+### 资源与质量
 
-## 支持范围
+以 lab10 流水线 CPU 为例（xc7a100t）：
 
-### 开发板
+| 资源 | Vivado 2020.2 | 本项目（nextpnr） | 差异 |
+|---|---|---|---|
+| LUT | 1208 | 2069 | +71% |
+| 触发器 | 594 | 597 | +0.5% |
+| BRAM36 | 16 | 16 | 一致 |
+| DSP48 | 0 | 0 | 一致 |
+| CARRY4 | — | 72 | — |
+| BUFG | — | 4 | — |
 
-| 开发板 | 状态 |
-|---|---|
-| **Nexys A7-100T**（xc7a100tcsg324-1） | ✅ **完全支持**（默认） |
-| Arty A7-35T / A7-100T | ⚠️ 理论可用（同系列芯片，需改配置） |
-| 其他 Xilinx 7 系列（Spartan-7 / Kintex-7） | ⚠️ 理论可用（需改配置和 prjxray 数据库） |
-| 非 Xilinx（Altera/Lattice） | ❌ 不支持 |
+时序（clk25 约束 25MHz）：
 
-**当前默认配置只针对 Nexys A7-100T。** 换板子需要改 `device`、`part`、`board` 配置（环境变量或 `config.json`）。
-
-### 软件格式
-
-| 格式 | 支持 |
-|---|---|
-| Verilog (.v / .sv) | ✅ |
-| VHDL | ❌（Yosys 需要 GHDL 插件，未集成） |
-| XDC 约束 | ✅ |
-| Vivado .xpr 工程 | ✅ **可直接打开** |
-| Vivado .xci IP | ⚠️ **自动替换成纯 Verilog 等价模块** |
-
----
-
-## 特色
-
-### 🍎 macOS 原生运行
-
-不用虚拟机、不用装 X11、不用命令行。**双击 App 就能用**。
-
-### ⚡ 比 Vivado 快很多
-
-| 操作 | Vivado | FPGA Compat |
+| 指标 | Vivado | 本项目 |
 |---|---|---|
-| 综合（小型设计） | 2-5 分钟 | **5-10 秒** |
-| 综合（流水线 CPU） | 5-10 分钟 | **1 分钟** |
-| 启动 | 30 秒+ | **2 秒** |
-| 安装 | 20GB+ | **2.4GB（含全部工具）** |
+| 时序结果 | WNS 3.788ns（PASS） | 33.2MHz（PASS） |
+| 余量 | 约 15% | 约 33% |
 
-**注**：快的原因是开源工具链不做激进优化，代价是资源占用比 Vivado 高约 70%（LUT），时序余量稍小。**对课程实验、中小设计完全够用。**
+**结论**：触发器和 BRAM 完全一致（说明逻辑结构正确），LUT 多 71%；时序都能通过，但开源工具链的余量估算可能不如 Vivado 准确。对课程实验和中小设计够用，对资源紧张或高速设计需要谨慎。
 
-### 🔄 和 Vivado 双向兼容
+### 兼容性
 
-**Vivado → FPGA Compat**：
-- 直接打开 `.xpr` 工程文件
-- 自动识别 rtl/、constrs/、tb/ 文件
-- IP 核（.xci）自动生成等价纯 Verilog 模块
-
-**FPGA Compat → Vivado**：
-- 「导出 .xpr」生成标准 Vivado 工程
-- 复制整个工程目录，Vivado 能直接打开、综合、出 bit
-- **已在 Vivado 2020.2 上验证**
-
-### 🧩 图形化 IP 配置
-
-不用写模板代码，点几下生成：
-
-| IP | 说明 |
-|---|---|
-| BRAM | 单口 / 简单双口 / 真双口 / 单口ROM / 双口ROM |
-| FIFO | 同步 / 异步（跨时钟域，格雷码指针） |
-| 时钟分频 | 50% 占空比，可选 BUFG |
-| 按键防抖 | 两级同步 + 20 位计数器 |
-| 时钟使能 | ce 脉冲（推荐代替分频时钟） |
-
-生成的模块是**纯 Verilog**，Vivado 和开源工具链都能综合。
-
-### 📝 智能编辑
-
-- **语法检查**：停止打字 600ms 自动检查，错误行红色波浪线，悬停显示错误
-- **符号索引**：大纲视图，按模块分组，显示位宽/数组/来源文件，双击跳转
-- **自动补全**：Verilog 关键字 + 工程内模块/信号名
-- **自动缩进**：回车保持缩进
-- **多标签页**：同时编辑多个文件
-
-### 🌊 仿真 + 波形
-
-- 一键仿真，自动生成 VCD
-- 用 GTKWave 看波形（专业查看器）
-- 自动识别 tb/ 目录的 testbench
-
-### 🌏 中英文切换
-
-菜单、工具栏、弹窗、用户手册全部支持中英文。
+`.xpr` 工程已被 Vivado 2020.2 成功打开、综合、生成 bitstream（需修正 xdc 的 `UsedIn` 属性，本项目已处理）。
 
 ---
 
-## 快速开始
+## 限制
 
-### 安装
+客观列出目前已知的问题：
 
-1. 下载 `FPGA Compat.app`（约 2.4GB）
-2. 拖到「应用程序」文件夹
-3. 双击运行
+1. **只支持 Nexys A7-100T**。其他板子需要修改 `device`/`part`/`board` 配置，且未验证。
+2. **不支持 VHDL**。Yosys 需要 GHDL 插件，未集成。
+3. **只能替换简单 IP**。BRAM、ROM、FIFO、时钟这类可以自动生成纯 Verilog；AXI、DDR、PCIe 等复杂 IP 无法替换。
+4. **资源占用比 Vivado 高约 70%**（LUT），时序余量更小。
+5. **高速设计未验证**。目前最高只测过 100MHz 左右的时钟。
+6. **多时钟域约束支持有限**。XDC 只处理基本的引脚约束和时钟定义。
+7. **Vivado 兼容性只验证了 2020.2 一个版本**。其他版本未测试。
+8. **macOS 上需要手动移除 quarantine 属性**（因为未做 Apple 公证）。
 
-**首次启动**会自动检测工具链，全部就绪即可使用。
+---
 
-> **⚠️ 如果提示「已损坏，无法打开」**
->
-> 这是 macOS 的 Gatekeeper 拦截（应用未经过 Apple 公证，不是真的损坏）。
->
-> **先把 App 拖到「应用程序」文件夹**，然后打开终端执行：
->
-> ```bash
-> sudo xattr -cr "/Applications/FPGA Compat.app"
-> ```
->
-> 输入密码后，就能正常双击运行了。
+## 后续计划
+
+优先级从高到低：
+
+1. **支持更多开发板**（Arty A7、Basys 3 等，需要整理每个板子的约束和 prjxray 数据库）
+2. **完善 Vivado 兼容性**（测试更多 Vivado 版本，支持更多 IP 类型）
+3. **多时钟域约束**（支持 `create_generated_clock`、`set_clock_groups` 等）
+4. **关键路径可视化**
+5. **RTL 电路图**（用 Yosys + Graphviz）
+6. **VHDL 支持**（集成 GHDL）
+7. **打包体积优化**（当前压缩后约 585MB，主要是工具链）
+
+---
+
+## 安装
+
+### 要求
+- macOS（Apple Silicon 或 Intel）
+- Nexys A7-100T 开发板（可选，只是不烧录的话不需要）
+
+### 步骤
+
+1. 下载 `FPGA_Compat_macOS.tar.gz`（约 585MB）
+2. 解压，得到 `FPGA Compat.app`
+3. 拖到「应用程序」文件夹
+4. 打开终端，执行：
+
+```bash
+sudo xattr -cr "/Applications/FPGA Compat.app"
+```
+
+5. 输入密码，然后双击运行
+
+> 第 4 步是 macOS 的 Gatekeeper 检查（应用未公证）。不是应用真的损坏。
+
+### 首次启动
+
+应用会自动检测工具链。所有工具已打包在 App 内，正常情况应该全部就绪。
+
+---
+
+## 使用
 
 ### 新建工程
 
 ```
-工程 → 新建工程 → 选一个目录
+工程 → 新建工程 → 选择目录
 ```
 
-会自动创建：
+生成结构：
 ```
 <工程目录>/
 ├── <工程名>.xpr      Vivado 工程文件
 ├── rtl/              Verilog 源码
-├── constrs/          约束文件
+├── constrs/          约束文件（.xdc）
 └── tb/               testbench
 ```
 
 ### 打开已有工程
 
 ```
-工程 → 打开工程 → 选 .xpr 文件
+工程 → 打开工程 → 选择 .xpr 文件
 ```
 
-### 编写 + 仿真 + 综合 + 烧录
+### 编译和烧录
 
-1. **写代码**：双击工程树文件，或「文件 → 打开文件」
-2. **仿真**：`实现 → 仿真`（先放 testbench 到 tb/）
-3. **看波形**：`实现 → 波形查看器`
-4. **综合**：`实现 → 综合`
-5. **生成 bit**：`实现 → 生成 bit`
-6. **烧录**：`实现 → 烧录`，选 .bit 文件
+1. 写代码（双击工程树文件）
+2. 仿真：`实现 → 仿真`（需要 `tb/` 目录里有 testbench）
+3. 看波形：`实现 → 波形查看器`
+4. 综合：`实现 → 综合`
+5. 生成 bit：`实现 → 生成 bit`
+6. 烧录：`实现 → 烧录`，选择 `.bit` 文件
 
----
-
-## 快捷键
+### 快捷键
 
 | 快捷键 | 功能 |
 |---|---|
@@ -207,7 +237,7 @@ Verilog/XDC  →  Yosys 综合  →  nextpnr 布局布线  →  prjxray 出 bit 
 
 ## 命令行
 
-GUI 之外也提供命令行工具，适合脚本化：
+GUI 之外提供命令行工具：
 
 ```bash
 # 扫描工程里的 IP
@@ -216,10 +246,10 @@ python3 -m compat.cli scan <工程目录>
 # 探测开发板
 python3 -m compat.cli detect
 
-# 烧录（--bulk-erase 先擦 flash，较慢）
+# 烧录
 python3 -m compat.cli flash <bit 文件>
 
-# 完整构建（综合 → 布线 → bit）
+# 完整构建
 python3 -m compat.cli build <工程目录> --top <顶层模块>
 
 # 单个 IP 生成
@@ -231,58 +261,16 @@ python3 -m compat.cli coe imem.coe -o imem.hex --pad-to 16384
 
 ---
 
-## 结构
+## 依赖的开源项目
 
-```
-fpga-compat/
-├── compat/               # 核心逻辑
-│   ├── xci.py            # .xci IP 解析
-│   ├── bram.py           # BRAM/ROM 生成
-│   ├── ip_templates.py   # FIFO/分频/防抖模板
-│   ├── coe.py            # .coe → .hex
-│   ├── xpr.py            # .xpr 生成（Vivado 兼容）
-│   ├── project.py        # 工程配置
-│   ├── tb_gen.py         # testbench 生成器
-│   ├── vcd.py            # VCD 解析
-│   ├── report.py         # 资源/时序报告解析
-│   ├── toolcheck.py      # 工具链检测
-│   └── cli.py            # 命令行
-├── gui/                  # 图形界面
-│   ├── main.py           # 主窗口
-│   ├── editor.py         # 编辑器（语法检查/补全/行号）
-│   ├── ip_dialog.py      # IP 配置对话框
-│   ├── wave.py           # 波形查看器（备用）
-│   ├── symbols.py        # 符号索引
-│   ├── syntax.py         # 语法检查
-│   └── i18n.py           # 国际化
-└── dist/                 # 打包输出
-```
+- [Yosys](https://github.com/YosysHQ/yosys) — 综合
+- [nextpnr](https://github.com/openXC7/nextpnr) — 布局布线（openXC7 的 Xilinx 后端）
+- [Project X-Ray](https://github.com/f4pga/prjxray) — Xilinx 7 系列 bitstream 格式
+- [openFPGALoader](https://github.com/trabucayre/openFPGALoader) — 烧录
+- [Icarus Verilog](https://github.com/steveicarus/iverilog) — 仿真
+- [GTKWave](https://github.com/gtkwave/gtkwave) — 波形查看
 
----
-
-## 已知限制
-
-| 限制 | 说明 |
-|---|---|
-| **只支持 Nexys A7-100T** | 其他板子需要改配置 |
-| **不支持 VHDL** | 需要 GHDL 插件 |
-| **不支持复杂 IP** | AXI、DDR、PCIe 等无法替换 |
-| **资源占用比 Vivado 高** | LUT 多约 70%，时序余量稍小 |
-| **不支持高速设计** | 100MHz 以上没有验证 |
-| **暂不支持多时钟域约束** | XDC 只处理基本引脚和时钟 |
-
----
-
-## 技术背景
-
-底层依赖三大开源项目：
-
-- **[Yosys](https://github.com/YosysHQ/yosys)** —— 开源综合框架
-- **[nextpnr](https://github.com/openXC7/nextpnr)** —— 开源布局布线（openXC7 的 Xilinx 后端）
-- **[Project X-Ray](https://github.com/f4pga/prjxray)** —— Xilinx 7 系列 bitstream 逆向工程
-- **[openFPGALoader](https://github.com/trabucayre/openFPGALoader)** —— 开源烧录工具
-
-本项目的工作是把它们**串起来、包成 GUI、加上 Vivado 兼容层**。
+本项目的工作是整合和封装，核心算法都是这些项目提供的。
 
 ---
 
@@ -294,7 +282,4 @@ MIT
 
 ## 致谢
 
-- openXC7 团队（nextpnr Xilinx 后端）
-- Project X-Ray 团队（bitstream 逆向）
-- YosysHQ（综合框架和 oss-cad-suite）
-- 以及所有开源 FPGA 工具链的贡献者
+感谢开源 FPGA 工具链的所有贡献者。没有这些项目，这个工具不可能存在。

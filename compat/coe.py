@@ -66,3 +66,82 @@ def infer_width(coe_path: str) -> int:
         best = max(best, v.bit_length())
     best = max(best, 1)
     return ((best + 7) // 8) * 8
+
+
+def mif_to_hex(mif_path: str, hex_path: str, pad_to: int | None = None) -> int:
+    """Vivado .mif (Memory Initialization File) → $readmemh 格式。
+
+    MIF 格式：
+        WIDTH=32;
+        DEPTH=65536;
+        ADDRESS_RADIX=HEX;
+        DATA_RADIX=HEX;
+        CONTENT BEGIN
+          0000 : 00002503;
+          ...
+        END;
+    """
+    import re
+    text = open(mif_path, "r", encoding="utf-8", errors="replace").read()
+
+    # 读 WIDTH/DEPTH/DATA_RADIX
+    w = re.search(r"WIDTH\s*=\s*(\d+)", text, re.I)
+    radix = re.search(r"DATA_RADIX\s*=\s*(\w+)", text, re.I)
+    radix_val = (radix.group(1) if radix else "HEX").upper()
+    base = {"HEX": 16, "DEC": 10, "BIN": 2, "OCT": 8}.get(radix_val, 16)
+
+    # 读 CONTENT BEGIN...END
+    m = re.search(r"CONTENT\s+BEGIN(.*?)END", text, re.S | re.I)
+    if m:
+        body = m.group(1)
+    else:
+        # 纯二进制行格式（每行只有数据，无头无地址）
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        if lines and all(set(ln) <= {"0", "1"} for ln in lines):
+            out = [format(int(ln, 2), "x") for ln in lines]
+            if pad_to and len(out) < pad_to:
+                out += ["0"] * (pad_to - len(out))
+            with open(hex_path, "w", encoding="utf-8") as f:
+                f.write("\n".join(out) + "\n")
+            return len(out)
+        raise ValueError(f"{mif_path}: 找不到 CONTENT BEGIN...END，也不是纯二进制格式")
+
+    values = {}
+    for line in body.splitlines():
+        line = line.strip()
+        if not line or line.startswith("--"):
+            continue
+        # addr : data ;
+        mm = re.match(r"([0-9A-Fa-f]+)\s*:\s*([0-9A-Fa-f?]+)\s*;", line)
+        if mm:
+            try:
+                addr = int(mm.group(1), 16)
+                val = mm.group(2)
+                if "?" in val:
+                    continue
+                values[addr] = format(int(val, base), "x")
+            except ValueError:
+                continue
+
+    if not values:
+        raise ValueError(f"{mif_path}: 没有解析到数据")
+
+    max_addr = max(values)
+    out = []
+    for i in range(max_addr + 1):
+        out.append(values.get(i, "0"))
+    if pad_to and len(out) < pad_to:
+        out += ["0"] * (pad_to - len(out))
+
+    with open(hex_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(out) + "\n")
+    return len(out)
+
+
+def convert_to_hex(init_path: str, hex_path: str, pad_to: int | None = None) -> int:
+    """自动识别 .coe / .mif 并转换。"""
+    from pathlib import Path
+    p = Path(init_path)
+    if p.suffix.lower() == ".mif":
+        return mif_to_hex(init_path, hex_path, pad_to)
+    return coe_to_hex(init_path, hex_path, pad_to)

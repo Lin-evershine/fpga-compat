@@ -154,7 +154,6 @@ class MainWindow(QMainWindow):
         self.act_save = QAction(t("save"), self, shortcut="Ctrl+S", triggered=self.on_save)
         self.act_new = QAction(t("new_project"), self, shortcut="Ctrl+N", triggered=self.on_new)
         self.act_open = QAction(t("open_project"), self, shortcut="Ctrl+O", triggered=self.on_open)
-        self.act_build = QAction(t("build"), self, shortcut="F7", triggered=self.on_build)
         self.act_flash = QAction(t("flash"), self, shortcut="F8", triggered=self.on_flash)
         self.act_ip = QAction(t("ip_config"), self, triggered=self.on_ip)
         self.act_check = QAction(t("check_syntax"), self, shortcut="F6", triggered=self.on_check_syntax)
@@ -165,6 +164,7 @@ class MainWindow(QMainWindow):
         self.act_xpr = QAction(t("export_xpr"), self, triggered=self.on_export_xpr)
         self.act_report = QAction(t("resource_report"), self, triggered=self.on_report)
         self.act_wave = QAction(t("waveform"), self, triggered=self.on_wave)
+        self.act_serial = QAction("串口终端", self, triggered=self.on_serial)
         self.act_gen_tb = QAction(t("gen_tb"), self, triggered=self.on_gen_tb)
         self.act_add_file = QAction(t("add_file"), self, triggered=self.on_add_file)
         self.act_rm_file = QAction(t("remove_file"), self, triggered=self.on_remove_file)
@@ -174,13 +174,14 @@ class MainWindow(QMainWindow):
         self.act_lang_en = QAction("English", self, triggered=lambda: self.on_set_lang("en"))
         # action -> i18n key（切换语言时重设文本）
         self._act_keys = {
+            self.act_serial: "serial",
             self.act_new_file: "new_file", self.act_open_file: "open_file",
             self.act_save: "save", self.act_new: "new_project", self.act_open: "open_project",
             self.act_add_file: "add_file", self.act_rm_file: "remove_file",
             self.act_gen_tb: "gen_tb", self.act_top: "set_top", self.act_ip: "ip_config",
             self.act_xpr: "export_xpr", self.act_check: "check_syntax", self.act_sim: "simulate",
             self.act_wave: "waveform", self.act_synth: "synthesize", self.act_bit: "gen_bit",
-            self.act_report: "resource_report", self.act_build: "build", self.act_flash: "flash",
+            self.act_report: "resource_report", self.act_flash: "flash",
             self.act_quit: "quit", self.act_help: "help",
         }
 
@@ -207,11 +208,11 @@ class MainWindow(QMainWindow):
         m_proj.addAction(self.act_ip)
 
         m_tool = mb.addMenu(t("menu_impl"))
-        m_tool.addActions([self.act_check, self.act_sim, self.act_wave])
+        m_tool.addActions([self.act_check, self.act_sim, self.act_wave, self.act_serial])
         m_tool.addSeparator()
         m_tool.addActions([self.act_synth, self.act_bit, self.act_report])
         m_tool.addSeparator()
-        m_tool.addActions([self.act_build, self.act_flash])
+        m_tool.addActions([self.act_flash])
 
         m_help = mb.addMenu(t("menu_help"))
         m_help.addAction(self.act_help)
@@ -229,6 +230,8 @@ class MainWindow(QMainWindow):
         self.tree = QTreeWidget()
         self.tree.setHeaderLabel("工程")
         self.tree.itemDoubleClicked.connect(self.on_tree_double)
+        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self.on_tree_context)
         self.left_tabs.addTab(self.tree, "工程")
 
         self.outline = QTreeWidget()
@@ -277,8 +280,8 @@ class MainWindow(QMainWindow):
         mp.addActions([self.act_new, self.act_open, self.act_add_file, self.act_rm_file,
                        self.act_gen_tb, self.act_top, self.act_ip, self.act_xpr])
         mi = self.inner_menu.addMenu("⚙️ 实现")
-        mi.addActions([self.act_check, self.act_sim, self.act_wave, self.act_synth,
-                       self.act_bit, self.act_report, self.act_build, self.act_flash])
+        mi.addActions([self.act_check, self.act_sim, self.act_wave, self.act_serial,
+                       self.act_synth, self.act_bit, self.act_report, self.act_flash])
         th.addWidget(self.inner_menu)
         th.addStretch(1)
 
@@ -310,13 +313,14 @@ class MainWindow(QMainWindow):
         f, _ = QFileDialog.getOpenFileName(self, "打开工程", str(Path.home()), "Vivado 工程 (*.xpr)")
         if not f:
             return
-        from compat.xpr import parse_xpr
+        from compat.xpr import parse_xpr_files
         try:
-            info = parse_xpr(Path(f))
+            info = parse_xpr_files(Path(f))
         except Exception as e:
             QMessageBox.warning(self, t("msg_open_failed"), str(e))
             return
         self.project_root = info["project_dir"]
+        self._xpr_info = info
         self.top_module = info.get("top") or None
         # 更新所有已打开编辑器的工程目录
         for i in range(self.tabs.count()):
@@ -366,34 +370,170 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QMessageBox.warning(self, t("msg_save_failed"), str(e))
 
+    def _project_sources(self) -> list[Path]:
+        """工程源文件：优先 .xpr 列表，否则 rtl/。"""
+        info = getattr(self, "_xpr_info", None)
+        if info:
+            # .xpr 里的 .v + .xci 旁边生成的 .v（未加入 xpr 的）
+            files = []
+            seen = set()
+            for f in info.get("sources", []):
+                if f.exists() and f.suffix in (".v", ".sv") and f.resolve() not in seen:
+                    seen.add(f.resolve())
+                    files.append(f)
+            for xci in info.get("ips", []):
+                v = xci.with_suffix(".v")
+                if v.exists() and v.resolve() not in seen:
+                    seen.add(v.resolve())
+                    files.append(v)
+            if files:
+                return files
+        rtl = self.project_root / "rtl" if self.project_root else None
+        if rtl and rtl.exists():
+            return sorted(rtl.glob("*.v")) + sorted(rtl.glob("*.sv"))
+        return []
+
+    def _project_tbs(self) -> list[Path]:
+        """testbench 文件：优先 .xpr sim 列表，否则 tb/。"""
+        info = getattr(self, "_xpr_info", None)
+        if info and info.get("sims"):
+            return [f for f in info["sims"] if f.exists()]
+        tb = self.project_root / "tb" if self.project_root else None
+        if tb and tb.exists():
+            return sorted(tb.glob("*.v"))
+        return []
+
+    def _project_constrs(self) -> list[Path]:
+        """约束文件：优先 .xpr 列表，否则 constrs/。"""
+        info = getattr(self, "_xpr_info", None)
+        if info and info.get("constrs"):
+            return [f for f in info["constrs"] if f.exists()]
+        c = self.project_root / "constrs" if self.project_root else None
+        if c and c.exists():
+            return sorted(c.glob("*.xdc"))
+        return []
+
     def _refresh_tree(self):
+        """工程树：优先用 .xpr 文件列表，否则扫 rtl/constrs。"""
         self.tree.clear()
         if not self.project_root:
             return
         root_item = QTreeWidgetItem([self.project_root.name])
         self.tree.addTopLevelItem(root_item)
-        for sub in ("rtl", "constrs", "ip"):
-            p = self.project_root / sub
-            if not p.exists():
-                continue
-            node = QTreeWidgetItem([sub])
-            root_item.addChild(node)
-            for f in sorted(p.iterdir()):
-                if not f.is_file():
+
+        xpr_info = getattr(self, "_xpr_info", None)
+        if xpr_info and (xpr_info.get("sources") or xpr_info.get("constrs")):
+            groups = {
+                "源文件": [f for f in xpr_info["sources"] if f.exists()],
+                "约束": [f for f in xpr_info["constrs"] if f.exists()],
+                "仿真": [f for f in xpr_info["sims"] if f.exists()],
+                "IP": [f for f in xpr_info["ips"] if f.exists()]
+                      + [f.with_suffix(".v") for f in xpr_info["ips"] if f.with_suffix(".v").exists()],
+            }
+            for name, files in groups.items():
+                if not files:
                     continue
-                # 自动忽略非工程文件
-                if f.name.startswith(".") or f.name.endswith((".bak", "~", ".tmp", ".log", ".json", ".fasm", ".frames", ".bit", ".vp")):
+                node = QTreeWidgetItem([f"{name} ({len(files)})"])
+                root_item.addChild(node)
+                for f in files:
+                    item = QTreeWidgetItem([f.name])
+                    item.setData(0, Qt.UserRole, str(f))
+                    item.setToolTip(0, str(f))
+                    node.addChild(item)
+                node.setExpanded(True)
+        else:
+            # 回退：扫 rtl/、constrs/
+            for sub in ("rtl", "constrs", "tb"):
+                p = self.project_root / sub
+                if not p.exists():
                     continue
-                if sub == "rtl" and f.suffix not in (".v", ".sv", ".vh"):
-                    continue
-                if sub == "constrs" and f.suffix != ".xdc":
-                    continue
-                node.addChild(QTreeWidgetItem([f.name]))
+                node = QTreeWidgetItem([sub])
+                root_item.addChild(node)
+                for f in sorted(p.iterdir()):
+                    if not f.is_file():
+                        continue
+                    if f.name.startswith(".") or f.name.endswith((".bak", "~", ".tmp", ".log", ".json", ".fasm", ".frames", ".bit")):
+                        continue
+                    if sub == "rtl" and f.suffix not in (".v", ".sv", ".vh"):
+                        continue
+                    if sub == "constrs" and f.suffix != ".xdc":
+                        continue
+                    item = QTreeWidgetItem([f.name])
+                    item.setData(0, Qt.UserRole, str(f))
+                    node.addChild(item)
+                node.setExpanded(True)
         root_item.setExpanded(True)
+
+    def on_tree_context(self, pos):
+        item = self.tree.itemAt(pos)
+        if not item:
+            return
+        path = item.data(0, Qt.UserRole)
+        if not path:
+            return
+        p = Path(path)
+        if p.suffix != ".xci":
+            return
+        menu = QMenu(self)
+        act = menu.addAction("生成等价 .v（不加入 .xpr）")
+        act.triggered.connect(lambda: self._gen_ip_verilog(p))
+        menu.exec(self.tree.mapToGlobal(pos))
+
+    def _gen_ip_verilog(self, xci: Path):
+        """把 .xci 生成同名同义的 .v，放在它旁边（不进 .xpr）。"""
+        from compat.xci import is_blk_mem_gen, parse_xci
+        from compat.bram import generate
+        if not is_blk_mem_gen(str(xci)):
+            QMessageBox.information(self, "提示", "这个 IP 暂时不支持自动生成（只支持 BRAM/ROM）")
+            return
+        try:
+            p = parse_xci(str(xci))
+            init_hex = None
+            if p.init_file_name and p.init_file_name != "no_coe_file_loaded":
+                # 找 .coe 并转 .hex
+                coe_name = Path(p.init_file_name).name
+                coe_path = None
+                for cand in (xci.parent / coe_name,):
+                    if cand.exists():
+                        coe_path = cand
+                        break
+                if not coe_path and self.project_root:
+                    # 在工程里找
+                    hits = list(self.project_root.rglob(coe_name))
+                    if hits:
+                        coe_path = hits[0]
+                if coe_path and coe_path.exists():
+                    from compat.coe import convert_to_hex
+                    hex_path = xci.with_suffix(".hex")
+                    convert_to_hex(str(coe_path), str(hex_path))
+                    init_hex = hex_path.name
+                    self.log.append(f"[IP] {coe_path.name} → {hex_path.name}")
+                else:
+                    init_hex = Path(p.init_file_name).stem + ".hex"
+            code = generate(p, init_hex)
+        except Exception as e:
+            QMessageBox.warning(self, "生成失败", str(e))
+            return
+        out = xci.with_suffix(".v")
+        out.write_text(code, encoding="utf-8")
+        # 加入内存里的源文件列表（开源工具链能用），但不写 xpr
+        info = getattr(self, "_xpr_info", None)
+        if info is not None and out not in info.get("sources", []):
+            info["sources"].append(out)
+        self.log.append(f"[IP] 已生成 {out}")
+        self._refresh_tree()
+        self._refresh_outline_project()
+        QMessageBox.information(self, "完成",
+            f"已生成 {out.name}\n\n注意：没有写入 .xpr，Vivado 打开时不会冲突。\n"
+            f"开源工具链会自动扫描这个文件。")
 
     def on_tree_double(self, item, col):
         # 双击文件打开
         if not self.project_root:
+            return
+        pdata = item.data(0, Qt.UserRole)
+        if pdata:
+            self._open_file(Path(pdata))
             return
         path = self.project_root / item.parent().text(0) / item.text(0)
         if path.is_file():
@@ -451,7 +591,7 @@ class MainWindow(QMainWindow):
         # 找模块所在文件
         import re
         target = None
-        for f in sorted((self.project_root / "rtl").glob("*.v")):
+        for f in self._project_sources():
             txt = f.read_text(encoding="utf-8", errors="replace")
             if re.search(rf"^\s*module\s+{re.escape(top)}\b", txt, re.M):
                 target = f
@@ -499,19 +639,36 @@ class MainWindow(QMainWindow):
         self._refresh_outline_project()
 
     def on_remove_file(self):
-        """从工程移除选中的文件（移到 .trash/，不直接删）。"""
+        """从工程移除选中的文件：先试 .xpr，失败则移到 .trash/。"""
         item = self.tree.currentItem()
         if not item or not self.project_root:
             return
-        parent = item.parent()
-        if not parent:
+        pdata = item.data(0, Qt.UserRole)
+        if not pdata:
             return
-        sub = parent.text(0)
-        if sub not in ("rtl", "constrs"):
-            return
-        src = self.project_root / sub / item.text(0)
+        src = Path(pdata)
         if not src.exists():
             return
+
+        # 1. 尝试从 .xpr 移除
+        xprs = list(self.project_root.glob("*.xpr"))
+        removed_from_xpr = False
+        if xprs:
+            from compat.xpr import remove_file_from_xpr
+            removed_from_xpr = remove_file_from_xpr(xprs[0], src)
+
+        if removed_from_xpr:
+            # 同步内存列表
+            info = getattr(self, "_xpr_info", None)
+            if info:
+                for k in ("sources", "constrs", "sims", "ips"):
+                    info[k] = [f for f in info.get(k, []) if f.resolve() != src.resolve()]
+            self.log.append(f"[工程] 从 .xpr 移除 {src.name}（文件保留）")
+            self._refresh_tree()
+            self._refresh_outline_project()
+            return
+
+        # 2. 回退：移到 .trash/
         r = QMessageBox.question(self, t("msg_remove_file"), f"Move {src.name} to .trash/?")
         if r != QMessageBox.Yes:
             return
@@ -519,12 +676,13 @@ class MainWindow(QMainWindow):
         trash = self.project_root / ".trash"
         trash.mkdir(exist_ok=True)
         shutil.move(str(src), str(trash / src.name))
-        self.log.append(f"[工程] 移除 {src.name}")
+        self.log.append(f"[工程] 移到 .trash/ {src.name}")
         self._refresh_tree()
         self._refresh_outline_project()
 
     def on_export_xpr(self):
-        """生成 Vivado 能打开的 .xpr。"""
+        """导出工程包（zip）：含 .xpr、所有工程文件，排除 IP 生成的 .v。"""
+        import zipfile, shutil, tempfile
         from compat.xpr import write_xpr
         if not self.project_root:
             QMessageBox.information(self, "提示", t("msg_open_project_first"))
@@ -533,54 +691,117 @@ class MainWindow(QMainWindow):
         if not top:
             QMessageBox.information(self, "提示", "先设置顶层模块")
             return
-        try:
-            out = write_xpr(self.project_root, top)
-        except Exception as e:
-            QMessageBox.warning(self, t("msg_export_failed"), str(e))
-            return
-        self.log.append(f"[工程] 已导出 {out}")
-        self._refresh_tree()
 
-    def _refresh_outline(self, path: Path, text: str):
-        """按模块分组显示符号：module / input / output / wire / reg ..."""
-        from gui.symbols import parse_text
-        mods = parse_text(text, path)
-        self.outline.clear()
-        for ms in mods:
-            mod_node = QTreeWidgetItem([f"{ms.module}  ({ms.file})"])
-            self.outline.addTopLevelItem(mod_node)
-            groups = {}
-            for sym in ms.symbols:
-                if sym.kind == "module":
-                    continue
-                groups.setdefault(sym.kind, []).append(sym)
-            order = ("input", "output", "inout", "wire", "reg", "logic",
-                     "parameter", "localparam", "assign")
-            for kind in order:
-                if kind not in groups:
-                    continue
-                g = QTreeWidgetItem([kind])
-                mod_node.addChild(g)
-                for sym in groups[kind]:
-                    child = QTreeWidgetItem([sym.display()])
-                    child.setData(0, Qt.UserRole, sym.line)
-                    child.setToolTip(0, f"{sym.kind} {sym.display()}  行 {sym.line}")
-                    g.addChild(child)
-            mod_node.setExpanded(True)
+        default_name = f"{self.project_root.name}_export.zip"
+        out, _ = QFileDialog.getSaveFileName(self, "导出工程（给 Vivado）", str(self.project_root.parent / default_name), "Zip 压缩包 (*.zip)")
+        if not out:
+            return
+
+        info = getattr(self, "_xpr_info", None)
+        ip_verilogs = set()
+        if info:
+            for xci in info.get("ips", []):
+                v = xci.with_suffix(".v")
+                if v.exists():
+                    ip_verilogs.add(v.resolve())
+
+        try:
+            # 1. 临时目录：复制工程（排除生成物）
+            tmp = Path(tempfile.mkdtemp())
+            dst = tmp / self.project_root.name
+            ignore = shutil.ignore_patterns(
+                "*.bit", "*.fasm", "*.frames", "*.json", "*.rpt", "*.vvp", "*.vcd",
+                ".sim", "__pycache__", ".git", "*.xpr.bak",
+                "*.gen", "*.cache", "*.hw", "*.ip_user_files", "*.runs", "*.sim",
+                "*.srcs/sources_1/ip/*/synth", "*.srcs/sources_1/ip/*/sim",
+            )
+            shutil.copytree(self.project_root, dst, ignore=ignore)
+
+            # 2. 处理外部文件（不在工程目录里的）
+            external = []   # [(原路径, 压缩包内相对路径)]
+            if info:
+                for key in ("sources", "constrs", "sims"):
+                    for f in info.get(key, []):
+                        try:
+                            f.relative_to(self.project_root)
+                        except ValueError:
+                            # 不在工程目录内
+                            rel = Path("external") / f.name
+                            dest = dst / rel
+                            dest.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(f, dest)
+                            external.append((f, rel))
+
+            # 3. 删掉 IP 生成的 .v
+            removed = 0
+            for v in ip_verilogs:
+                rel = v.relative_to(self.project_root)
+                target = dst / rel
+                if target.exists():
+                    target.unlink()
+                    removed += 1
+
+            # 4. 重新生成 .xpr（排除生成的 .v）
+            write_xpr(dst, top, exclude_verilogs=None)
+
+            # 5. 把外部文件加入 .xpr（指向压缩包内的 external/）
+            if external:
+                import xml.etree.ElementTree as ET
+                xpr_new = dst / f"{dst.name}.xpr"
+                tree = ET.parse(str(xpr_new))
+                root_el = tree.getroot()
+                # 找 sources_1
+                target_fs = None
+                for fs in root_el.iter("FileSet"):
+                    if fs.get("Name") == "sources_1":
+                        target_fs = fs
+                        break
+                if target_fs is None:
+                    target_fs = root_el.find(".//FileSet")
+                for orig, rel in external:
+                    f_el = ET.SubElement(target_fs, "File")
+                    f_el.set("Path", "$PPRDIR/" + str(rel).replace("\\", "/"))
+                    fi = ET.SubElement(f_el, "FileInfo")
+                    ET.SubElement(fi, "Attr", {"Name": "UsedIn", "Val": "synthesis"})
+                    ET.SubElement(fi, "Attr", {"Name": "UsedIn", "Val": "simulation"})
+                tree.write(str(xpr_new), encoding="UTF-8", xml_declaration=True)
+
+            # 4. 打包
+            with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+                for f in dst.rglob("*"):
+                    if f.is_file():
+                        z.write(f, f.relative_to(tmp))
+
+            shutil.rmtree(tmp, ignore_errors=True)
+            self.log.append(f"[导出] {out}（移除 {removed} 个 IP 生成的 .v，外部文件 {len(external)} 个）")
+            QMessageBox.information(self, "导出完成",
+                f"已生成：{out}\n\n"
+                f"包含：.xpr、rtl/srcs、约束、tb、.xci\n"
+                f"排除：{removed} 个 IP 生成的 .v、构建产物（.bit/.fasm 等）")
+        except Exception as e:
+            QMessageBox.warning(self, "导出失败", str(e))
 
     def _refresh_outline_project(self):
-        """扫描整个工程的 rtl/ 下所有 .v，列出所有模块。"""
+        """优先按 .xpr 文件列表；否则扫 rtl/。"""
         from gui.symbols import parse_file
         self.outline.clear()
         if not self.project_root:
             return
-        rtl = self.project_root / "rtl"
-        if not rtl.exists():
+        # 优先用 .xpr 解析出的文件列表
+        src_files = []
+        xpr_info = getattr(self, "_xpr_info", None)
+        if xpr_info and xpr_info.get("sources"):
+            src_files = [f for f in xpr_info["sources"] if f.suffix in (".v", ".sv") and f.exists()]
+        if not src_files:
+            rtl = self.project_root / "rtl"
+            if rtl.exists():
+                src_files = sorted(rtl.glob("*.v"))
+        if not src_files:
             return
         # 先扫一遍，建立 模块名 -> 文件 映射
         parsed = []
         mod_to_file = {}
-        for f in sorted(rtl.glob("*.v")):
+        for f in sorted(src_files):
             try:
                 mods = parse_file(f)
             except Exception:
@@ -682,9 +903,8 @@ class MainWindow(QMainWindow):
         if not self.project_root:
             QMessageBox.information(self, "提示", t("msg_open_project_first"))
             return
-        srcs = sorted((self.project_root / "rtl").glob("*.v"))
-        tb_dir = self.project_root / "tb"
-        tb_srcs = sorted(tb_dir.glob("*.v")) if tb_dir.exists() else []
+        srcs = self._project_sources()
+        tb_srcs = self._project_tbs()
         if not tb_srcs:
             QMessageBox.information(self, "提示",
                 "没有 testbench。请在工程里建 tb/ 目录放 testbench 文件。")
@@ -715,7 +935,7 @@ class MainWindow(QMainWindow):
             patched.append(str(out_tb))
 
         out = str(self.project_root / ".sim" / "sim_out.vvp")
-        files = " ".join(str(p) for p in srcs) + " " + " ".join(patched)
+        files = " ".join(f'"{p}"' for p in srcs) + " " + " ".join(f'"{p}"' for p in patched)
         vcd = self.project_root / "wave.vcd"
         cmd = ["bash", "-c",
                f"iverilog -g2012 -o {out} {files} && cd {self.project_root} && vvp {out} && "
@@ -784,8 +1004,8 @@ class MainWindow(QMainWindow):
         mp.addActions([self.act_new, self.act_open, self.act_add_file, self.act_rm_file,
                        self.act_gen_tb, self.act_top, self.act_ip, self.act_xpr])
         mi = self.inner_menu.addMenu("⚙️ " + ("实现" if current_lang() == "zh" else "Implementation"))
-        mi.addActions([self.act_check, self.act_sim, self.act_wave, self.act_synth,
-                       self.act_bit, self.act_report, self.act_build, self.act_flash])
+        mi.addActions([self.act_check, self.act_sim, self.act_wave, self.act_serial,
+                       self.act_synth, self.act_bit, self.act_report, self.act_flash])
 
     HELP_ZH = """# FPGA Compat 使用说明
 
@@ -799,12 +1019,25 @@ class MainWindow(QMainWindow):
 7. 烧录：实现 → 烧录，选 .bit 文件
 
 ## 工程结构
+
+本工具**同时支持**两种工程布局：
+
+**A. 本工具新建的（简洁）**
     <工程目录>/
     ├── <工程名>.xpr          Vivado 工程文件
     ├── rtl/                  Verilog 源码
     ├── constrs/              约束文件（.xdc）
-    ├── tb/                   testbench
-    └── .fpga-compat.json     本工具配置（Vivado 忽略）
+    └── tb/                   testbench
+
+**B. Vivado 导出的（标准）**
+    <工程目录>/
+    ├── <工程名>.xpr
+    └── <工程名>.srcs/
+        ├── sources_1/new/    Verilog 源码
+        ├── sources_1/ip/     IP 核（.xci）
+        └── constrs_1/new/    约束文件
+
+打开工程后，文件列表**按 .xpr 里记录的文件**显示，不管放在哪个目录。
 
 ## IP 配置
 工程 → IP 配置，支持：
@@ -815,6 +1048,10 @@ class MainWindow(QMainWindow):
 - 时钟使能（ce）
 
 生成的模块是纯 Verilog，Vivado 和开源工具链都能综合。
+
+**已有的 Vivado IP**：在工程树里右键 `.xci` 文件，选「生成等价 .v」，
+会自动生成同名 Verilog 模块（并转换 .coe/.mif 初始化文件），
+供开源工具链综合使用。导出的压缩包会自动排除它，避免和 Vivado 冲突。
 
 ## 语法检查
 - 自动：停止打字 600ms 后自动检查，错误行有红色波浪线
@@ -835,7 +1072,13 @@ class MainWindow(QMainWindow):
 | Ctrl+B | 生成 bit |
 
 ## 导出给 Vivado
-工程 → 导出 .xpr（给 Vivado），生成标准 Vivado 工程文件。
+工程 → 导出工程（给 Vivado），生成一个 **zip 压缩包**，包含：
+- `.xpr` 工程文件（路径改为相对）
+- 所有源文件、约束、testbench、IP（.xci）
+- 工程目录外的文件（放进 `external/`）
+
+**自动排除**：IP 生成的 .v、构建产物（.bit/.fasm/.frames 等）。
+解压后可直接用 Vivado 打开、综合、出 bit。
 
 本工具只支持 Nexys A7-100T（xc7a100tcsg324-1）。
 
@@ -858,12 +1101,25 @@ class MainWindow(QMainWindow):
 7. Program: Implementation -> Program, select a .bit file
 
 ## Project Structure
-    <project dir>/
-    |-- <name>.xpr           Vivado project file
+
+Two layouts are supported:
+
+**A. Created by this tool (simple)**
+    <project>/
+    |-- <name>.xpr
     |-- rtl/                 Verilog sources
     |-- constrs/             Constraints (.xdc)
-    |-- tb/                  Testbenches
-    `-- .fpga-compat.json    Tool config (ignored by Vivado)
+    `-- tb/                  Testbenches
+
+**B. Exported by Vivado (standard)**
+    <project>/
+    |-- <name>.xpr
+    `-- <name>.srcs/
+        |-- sources_1/new/   Verilog sources
+        |-- sources_1/ip/    IP cores (.xci)
+        `-- constrs_1/new/   Constraints
+
+Files shown in the project tree come from the .xpr file list, wherever they live.
 
 ## IP Configuration
 Project -> IP Configuration supports:
@@ -894,7 +1150,7 @@ Generated modules are plain Verilog, usable in both Vivado and the open toolchai
 | Ctrl+B | Generate bitstream |
 
 ## Export to Vivado
-Project -> Export .xpr (for Vivado) generates a standard Vivado project.
+Project -> Export Project (for Vivado) generates a zip package that opens directly in Vivado.
 
 Only Nexys A7-100T (xc7a100tcsg324-1) is supported.
 
@@ -920,6 +1176,11 @@ Only Nexys A7-100T (xc7a100tcsg324-1) is supported.
         btn.clicked.connect(dlg.accept)
         v.addWidget(btn)
         dlg.show()
+
+    def on_serial(self):
+        from gui.serial_dialog import SerialDialog
+        dlg = SerialDialog(self)
+        dlg.exec()
 
     def on_wave(self):
         """用 GTKWave 打开波形（专业查看器）。"""
@@ -977,11 +1238,11 @@ Only Nexys A7-100T (xc7a100tcsg324-1) is supported.
         if not top:
             QMessageBox.information(self, "提示", "找不到顶层模块（rtl/ 下没有 .v）")
             return
-        rtl = sorted((self.project_root / "rtl").glob("*.v"))
+        rtl = self._project_sources()
         if not rtl:
-            QMessageBox.information(self, "提示", "rtl/ 目录为空")
+            QMessageBox.information(self, "提示", "没有源文件")
             return
-        files = " ".join(str(p) for p in rtl)
+        files = " ".join(f'"{p}"' for p in rtl)
         cmd = ["bash", "-c",
                f"yosys -p 'read_verilog -sv {files}; synth_xilinx -family xc7 -top {top} -json {top}.json'"]
         self._run_tool(cmd, "综合")
@@ -995,26 +1256,20 @@ Only Nexys A7-100T (xc7a100tcsg324-1) is supported.
         if not top:
             QMessageBox.information(self, "提示", "找不到顶层模块")
             return
-        rtl_dir = self.project_root / "rtl"
-        rtl = sorted(rtl_dir.glob("*.v"))
+        rtl = self._project_sources()
         if not rtl:
-            QMessageBox.information(self, "提示", "rtl/ 为空")
+            QMessageBox.information(self, "提示", "没有源文件")
             return
-        xdc = None
-        for cand in (self.project_root / "constrs", self.project_root):
-            if cand.exists():
-                xs = sorted(cand.glob("*.xdc"))
-                if xs:
-                    xdc = xs[0]
-                    break
+        xs = self._project_constrs()
+        xdc = xs[0] if xs else None
         if not xdc:
-            QMessageBox.information(self, "提示", "找不到 .xdc 约束文件（放在 constrs/ 下）")
+            QMessageBox.information(self, "提示", "找不到 .xdc 约束文件")
             return
 
         from compat.config import get as _cfg
         DEV = _cfg("device"); FAM = _cfg("prjxray_family")
         root = TOOLS
-        files = " ".join(str(p) for p in rtl)
+        files = " ".join(f'"{p}"' for p in rtl)
         proj = self.project_root
         script = f"""
 set -e
@@ -1028,7 +1283,7 @@ yosys -p "read_verilog -sv {files}; synth_xilinx -family xc7 -top {top} -json {t
 
 echo "=== [2/5] nextpnr 布局布线 ==="
 {root}/nextpnr/build/nextpnr-himbaechel --device xc7a100tcsg324-1 \
-    --json {top}.json --vopt xdc={xdc} --vopt fasm={top}.fasm --report {top}.rpt 2>&1 | grep -E "Max frequency|error" | tail -3
+    --json {top}.json --vopt xdc="{xdc}" --vopt fasm={top}.fasm --report {top}.rpt 2>&1 | grep -E "Max frequency|error" | tail -3
 
 echo "=== [3/5] FASM -> frames ==="
 python3 {root}/prjxray/utils/fasm2frames.py --db-root {root}/prjxray-db/artix7 \
@@ -1068,7 +1323,7 @@ ls -lh {top}.bit
             QMessageBox.information(self, "提示", t("msg_open_project_first"))
             return
         mods = []
-        for f in sorted((self.project_root / "rtl").glob("*.v")):
+        for f in self._project_sources():
             txt = f.read_text(encoding="utf-8", errors="replace")
             for m in re.finditer(r"^\s*module\s+(\w+)", txt, re.M):
                 mods.append(m.group(1))
@@ -1094,16 +1349,14 @@ ls -lh {top}.bit
                 self.log.append(f"[工程] 已更新 {xprs[0].name}")
 
     def _guess_top(self) -> str | None:
-        """优先用户指定的，否则取 rtl/ 里第一个模块名。"""
+        """优先：用户指定 > .xpr 记录的顶层 > 第一个模块。"""
         import re
         if self.top_module:
             return self.top_module
-        if not self.project_root:
-            return None
-        rtl = self.project_root / "rtl"
-        if not rtl.exists():
-            return None
-        for f in sorted(rtl.glob("*.v")):
+        info = getattr(self, "_xpr_info", None)
+        if info and info.get("top"):
+            return info["top"]
+        for f in self._project_sources():
             txt = f.read_text(encoding="utf-8", errors="replace")
             m = re.search(r"^\s*module\s+(\w+)", txt, re.M)
             if m:
@@ -1116,7 +1369,6 @@ ls -lh {top}.bit
             return
         self.log.append("[构建] 开始...")
         self.statusBar().showMessage("构建中...")
-        self.act_build.setEnabled(False)
 
         self.proc = QProcess(self)
         self.proc.setWorkingDirectory(str(self.project_root))
@@ -1140,7 +1392,6 @@ ls -lh {top}.bit
             self.log.append("[stderr] " + data.rstrip())
 
     def _build_done(self, code, status):
-        self.act_build.setEnabled(True)
         self.statusBar().showMessage(f"构建结束 (code={code})")
         self.log.append(f"[构建] 结束，退出码 {code}")
 

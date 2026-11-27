@@ -53,12 +53,13 @@ T = {
     "gen_tb": ("生成 testbench", "Generate Testbench"),
     "set_top": ("设置顶层", "Set Top Module"),
     "ip_config": ("IP 配置", "IP Configuration"),
-    "export_xpr": ("导出 .xpr（给 Vivado）", "Export .xpr (for Vivado)"),
+    "export_xpr": ("导出工程（给 Vivado）", "Export Project (for Vivado)"),
 
     # 实现
     "check_syntax": ("检查语法", "Check Syntax"),
     "simulate": ("仿真", "Simulate"),
     "waveform": ("波形查看器", "Waveform Viewer"),
+    "serial": ("串口终端", "Serial Terminal"),
     "synthesize": ("综合", "Synthesize"),
     "gen_bit": ("生成 bit", "Generate Bitstream"),
     "resource_report": ("资源/时序报告", "Resource/Timing Report"),
@@ -72,7 +73,7 @@ T = {
     "log_open_file": ("打开文件", "Open file"),
     "log_save": ("保存", "Saved"),
     "log_gen_tb": ("生成 testbench", "Generate testbench"),
-    "log_export_xpr": ("导出 .xpr", "Export .xpr"),
+    "log_export_xpr": ("导出工程", "Export project"),
     "log_flash": ("烧录", "Programming"),
     "log_flash_ok": ("烧录成功", "Programming succeeded"),
     "log_flash_fail": ("烧录失败", "Programming failed"),

@@ -19,13 +19,37 @@ def _esc(s: str) -> str:
              .replace(">", "&gt;").replace('"', "&quot;"))
 
 
-def generate_xpr(project_dir: Path, top: str, part: str = "xc7a100tcsg324-1") -> str:
+def generate_xpr(project_dir: Path, top: str, part: str = "xc7a100tcsg324-1",
+                  exclude_verilogs: set | None = None) -> str:
     project_dir = project_dir.resolve()
     name = project_dir.name
 
-    rtl_files = sorted((project_dir / "rtl").glob("*.v")) if (project_dir / "rtl").exists() else []
+    exclude = {p.resolve() for p in (exclude_verilogs or set())}
+    # 支持多种目录结构：rtl/、src/、<name>.srcs/sources_1/new/
+    srcs_dir = project_dir / f"{name}.srcs"
+    rtl_dirs = [
+        project_dir / "rtl",
+        project_dir / "src",
+        srcs_dir / "sources_1" / "new",
+        srcs_dir / "sources_1",
+    ]
+    rtl_files = []
+    seen = set()
+    for d in rtl_dirs:
+        if not d.exists():
+            continue
+        for f in sorted(d.glob("*.v")):
+            if f.resolve() in exclude or f.resolve() in seen:
+                continue
+            seen.add(f.resolve())
+            rtl_files.append(f)
     sv_files = sorted((project_dir / "rtl").glob("*.sv")) if (project_dir / "rtl").exists() else []
-    xdc_files = sorted((project_dir / "constrs").glob("*.xdc")) if (project_dir / "constrs").exists() else []
+    xdc_files = []
+    for d in (project_dir / "constrs", srcs_dir / "constrs_1" / "new", srcs_dir / "constrs_1"):
+        if d.exists():
+            xdc_files = sorted(d.glob("*.xdc"))
+            if xdc_files:
+                break
     tb_files = sorted((project_dir / "tb").glob("*.v")) if (project_dir / "tb").exists() else []
 
     def rel(p: Path) -> str:
@@ -52,8 +76,15 @@ def generate_xpr(project_dir: Path, top: str, part: str = "xc7a100tcsg324-1") ->
     )
     tb_entries = "".join(file_entry(p, "simulation") for p in tb_files)
 
+    # IP（.xci）
+    ip_files = []
+    ip_dir = srcs_dir / "sources_1" / "ip"
+    if ip_dir.exists():
+        ip_files = sorted(ip_dir.rglob("*.xci"))
+    ip_entries = "".join(file_entry(p, "synthesis") for p in ip_files)
+
     proj_id = uuid.uuid4().hex
-    xpr_path = str(project_dir / f"{name}.xpr")
+    xpr_path = "$PPRDIR/" + f"{name}.xpr"
 
     return f'''<?xml version="1.0" encoding="UTF-8"?>
 <!-- 由 fpga-compat 生成（Vivado 2020.2 兼容） -->
@@ -73,7 +104,7 @@ def generate_xpr(project_dir: Path, top: str, part: str = "xc7a100tcsg324-1") ->
   <FileSets Version="1" Minor="31">
     <FileSet Name="sources_1" Type="DesignSrcs" RelSrcDir="$PSRCDIR" RelGenDir="$PGENDIR/sources_1">
       <Filter Type="Srcs"/>
-{src_entries}      <Config>
+{ip_entries}{src_entries}      <Config>
         <Option Name="DesignMode" Val="RTL"/>
         <Option Name="TargetLanguage" Val="Verilog"/>
         <Option Name="TopModule" Val="{_esc(top)}"/>
@@ -127,9 +158,142 @@ def generate_xpr(project_dir: Path, top: str, part: str = "xc7a100tcsg324-1") ->
 '''
 
 
-def write_xpr(project_dir: Path, top: str, part: str = "xc7a100tcsg324-1") -> Path:
+def write_xpr(project_dir: Path, top: str, part: str = "xc7a100tcsg324-1",
+              exclude_verilogs: set | None = None) -> Path:
     project_dir = project_dir.resolve()
-    content = generate_xpr(project_dir, top, part)
+    content = generate_xpr(project_dir, top, part, exclude_verilogs)
     out = project_dir / f"{project_dir.name}.xpr"
+    # 覆盖前备份原文件
+    if out.exists():
+        import shutil
+        bak = out.with_suffix(".xpr.bak")
+        shutil.copy2(out, bak)
     out.write_text(content, encoding="utf-8")
     return out
+
+
+def parse_xpr(path: Path) -> dict:
+    """解析 .xpr，返回 {project_dir, name, part, top}。"""
+    import xml.etree.ElementTree as ET
+    tree = ET.parse(str(path))
+    root = tree.getroot()
+    project_dir = path.parent.resolve()
+
+    part = ""
+    top = ""
+    for opt in root.iter("Option"):
+        if opt.get("Name") == "Part" and not part:
+            part = opt.get("Val", "")
+        if opt.get("Name") == "TopModule" and not top:
+            top = opt.get("Val", "")
+    return {"project_dir": project_dir, "name": path.stem, "part": part, "top": top}
+
+
+def parse_xpr_files(path: Path) -> dict:
+    """解析 .xpr 的文件列表（支持 $PSRCDIR / $PPRDIR）。
+
+    返回 {project_dir, srcs_dir, part, top,
+          sources: [Path], constrs: [Path], sims: [Path], ips: [Path]}
+    """
+    import xml.etree.ElementTree as ET
+    tree = ET.parse(str(path))
+    root = tree.getroot()
+
+    # 以 .xpr 实际所在目录为准（Path 属性可能是别的机器的绝对路径）
+    project_dir = path.parent.resolve()
+
+    # .srcs 目录：优先 <xpr名>.srcs，否则找任何 .srcs
+    srcs_dir = project_dir / f"{path.stem}.srcs"
+    if not srcs_dir.exists():
+        cands = sorted(project_dir.glob("*.srcs"))
+        if cands:
+            srcs_dir = cands[0]
+
+    part = ""
+    top = ""
+    for opt in root.iter("Option"):
+        n = opt.get("Name")
+        v = opt.get("Val", "")
+        if n == "Part" and not part:
+            part = v
+        if n == "TopModule" and not top:
+            top = v
+
+    def resolve(p: str) -> Path:
+        p = p.replace("\\", "/")
+        p = p.replace("$PSRCDIR", str(srcs_dir))
+        p = p.replace("$PPRDIR", str(project_dir))
+        p = p.replace("$PGENDIR", str(project_dir / f"{project_dir.name}.gen"))
+        p = p.replace("$PCACHEDIR", str(project_dir / f"{project_dir.name}.cache"))
+        return Path(p)
+
+    sources, constrs, sims, ips = [], [], [], []
+    for fs in root.findall(".//FileSet"):
+        fname = fs.get("Name", "")
+        bucket = sims if fname.startswith("sim") else (constrs if fname.startswith("constr") else sources)
+        for f in fs.findall("File"):
+            fp = f.get("Path", "")
+            if not fp:
+                continue
+            real = resolve(fp)
+            if real.suffix == ".xci":
+                ips.append(real)
+            else:
+                bucket.append(real)
+
+    # 回退：如果 FileSet 为空，扫 .srcs 目录
+    if not sources and not constrs:
+        for sub in ("sources_1/new", "sources_1"):
+            d = srcs_dir / sub
+            if d.exists():
+                sources = sorted([f for f in d.glob("*.v") if f.is_file()])
+                if sources:
+                    break
+        for sub in ("constrs_1/new", "constrs_1"):
+            d = srcs_dir / sub
+            if d.exists():
+                constrs = sorted([f for f in d.glob("*.xdc") if f.is_file()])
+                if constrs:
+                    break
+        for sub in ("sim_1/new", "sim_1"):
+            d = srcs_dir / sub
+            if d.exists():
+                sims = sorted([f for f in d.glob("*.v") if f.is_file()])
+                if sims:
+                    break
+        ip_dir = srcs_dir / "sources_1" / "ip"
+        if ip_dir.exists():
+            ips = sorted(ip_dir.rglob("*.xci"))
+
+    return {
+        "project_dir": project_dir,
+        "srcs_dir": srcs_dir,
+        "part": part,
+        "top": top,
+        "sources": sources,
+        "constrs": constrs,
+        "sims": sims,
+        "ips": ips,
+    }
+
+
+def remove_file_from_xpr(xpr_path: Path, file_to_remove: Path) -> bool:
+    """从 .xpr 的 FileSet 里移除指定文件（磁盘文件保留）。"""
+    import xml.etree.ElementTree as ET
+    try:
+        tree = ET.parse(str(xpr_path))
+        root = tree.getroot()
+    except Exception:
+        return False
+
+    target = file_to_remove.name
+    removed = False
+    for fs in root.iter("FileSet"):
+        for f in list(fs.findall("File")):
+            path = f.get("Path", "")
+            if Path(path.replace("\\", "/")).name == target:
+                fs.remove(f)
+                removed = True
+    if removed:
+        tree.write(str(xpr_path), encoding="UTF-8", xml_declaration=True)
+    return removed

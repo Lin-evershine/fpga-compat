@@ -34,12 +34,20 @@ A desktop application that wraps the open-source FPGA toolchain (Yosys, nextpnr,
 - Export Vivado-compatible `.xpr`
 
 ### IP configuration
-Generate plain Verilog from GUI:
+
+Two separate things:
+
+**Creating new IPs** (Generate plain Verilog from GUI):
 - BRAM (single / simple-dual / true-dual / ROM)
 - FIFO (sync / async)
 - Clock divider
 - Button debouncer
 - Clock enable
+
+**Replacing existing Vivado IPs** (right-click a `.xci` → generate equivalent `.v`):
+- **Only `blk_mem_gen` (RAM/ROM) is supported**
+- `.coe` / `.mif` init files are converted to `.hex` automatically
+- FIFO, clock, and other IP types are **not** auto-replaced
 
 ### Build & verify
 - Simulation (Icarus Verilog, auto VCD)
@@ -129,7 +137,7 @@ The exported `.xpr` has been successfully opened, synthesized and bitstream-gene
 
 1. **Only Nexys A7-100T** verified.
 2. **No VHDL** (needs GHDL plugin).
-3. **Only simple IPs replaceable** (BRAM/ROM/FIFO/clock; no AXI/DDR/PCIe).
+3. **Existing IP replacement only covers RAM/ROM** (`blk_mem_gen`). FIFO, clock wizard, and other IP types cannot be auto-replaced — the GUI can only *create* new FIFO/clock/debounce modules, not convert existing `.xci` files of those types. AXI/DDR/PCIe are unsupported entirely.
 4. **~70% more LUTs** than Vivado.
 5. **High-speed designs untested** (up to ~100 MHz only).
 6. **Limited multi-clock constraint support**.

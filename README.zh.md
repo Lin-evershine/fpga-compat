@@ -32,12 +32,20 @@
 - 导出 Vivado 兼容的 `.xpr`
 
 ### IP 配置
-图形化生成，输出纯 Verilog：
+
+分两件事：
+
+**新建 IP**（图形化生成纯 Verilog）：
 - BRAM（单口、简单双口、真双口、ROM）
 - FIFO（同步、异步）
 - 时钟分频
 - 按键防抖
 - 时钟使能信号
+
+**替换已有 Vivado IP**（右键 `.xci` → 生成等价 `.v`）：
+- **只支持 `blk_mem_gen`（RAM/ROM）**
+- `.coe` / `.mif` 初始化文件自动转成 `.hex`
+- FIFO、时钟等其他 IP 类型**不能**自动替换
 
 ### 构建与验证
 - 仿真（Icarus Verilog，自动生成 VCD）
@@ -134,7 +142,7 @@ Vivado 兼容层做三件事：
 
 1. **只支持 Nexys A7-100T**。其他板子需要修改 `device`/`part`/`board` 配置，且未验证。
 2. **不支持 VHDL**。Yosys 需要 GHDL 插件，未集成。
-3. **只能替换简单 IP**。BRAM、ROM、FIFO、时钟这类可以自动生成纯 Verilog；AXI、DDR、PCIe 等复杂 IP 无法替换。
+3. **已有 IP 的自动替换只支持 RAM/ROM**（`blk_mem_gen`）。FIFO、时钟向导等其他类型的 `.xci` 无法自动转换——GUI 只能**新建** FIFO/时钟/防抖模块，不能把已有工程里的这些 IP 换掉。AXI、DDR、PCIe 完全不支持。
 4. **资源占用比 Vivado 高约 70%**（LUT），时序余量更小。
 5. **高速设计未验证**。目前最高只测过 100MHz 左右的时钟。
 6. **多时钟域约束支持有限**。XDC 只处理基本的引脚约束和时钟定义。

@@ -44,3 +44,30 @@ CFG = _load()
 
 def get(key: str) -> str:
     return CFG.get(key, DEFAULTS.get(key, ""))
+
+
+def find_bin(name: str, tools_dir) -> str:
+    """找工具：先 PATH，再内置工具链。
+
+    这样系统装了 yosys/iverilog 也能用，不硬依赖打包布局。
+    """
+    import shutil
+    from pathlib import Path
+
+    # 1. 内置工具链（版本可控，优先）
+    t = Path(tools_dir)
+    candidates = [
+        t / ".toolchain" / "oss-cad-suite" / "bin" / name,
+        t / ".toolchain" / "oss-cad-suite" / "bin" / (name + "s"),  # 兼容
+        t / "oss-cad-suite" / "bin" / name,
+        t / "bin" / name,
+    ]
+    for c in candidates:
+        if c.exists():
+            return str(c)
+
+    # 2. PATH
+    hit = shutil.which(name)
+    if hit:
+        return hit
+    return name

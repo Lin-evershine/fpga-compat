@@ -18,7 +18,9 @@ def find_iverilog(root: Path | None = None) -> str | None:
         return os.environ["IVERILOG"]
     # 2. 项目内置工具链
     if root:
-        p = root / ".toolchain" / "oss-cad-suite" / "bin" / "iverilog"
+        from compat.config import find_bin
+        hit = find_bin("iverilog", root)
+        p = Path(hit) if hit else (root / ".toolchain" / "oss-cad-suite" / "bin" / "iverilog")
         if p.exists():
             return str(p)
     # 3. PATH

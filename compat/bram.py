@@ -75,6 +75,10 @@ def _gen_rom(p: BramParams, init_hex: str | None) -> list[str]:
     out = [
         "module %s (" % p.instance,
         "    input  wire        clka,",
+    ]
+    if p.has_ena:
+        out.append("    input  wire        ena,")
+    out += [
         "    input  wire [%d:0] addra," % (ab - 1),
         "    output reg  [%d:0] douta" % (w - 1),
         ");",
@@ -87,7 +91,7 @@ def _gen_rom(p: BramParams, init_hex: str | None) -> list[str]:
     elif lat == 1:
         out += [
             "    always @(posedge clka)",
-            "        douta <= mem[addra];",
+            "        if (%sena) douta <= mem[addra];" % ("" if p.has_ena else "1'b1 && "),
         ]
     else:
         out += [

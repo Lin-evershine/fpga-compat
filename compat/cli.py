@@ -83,7 +83,8 @@ def _tools_dir():
 def cmd_detect(args) -> int:
     import subprocess, os
     tools = _tools_dir()
-    exe = str(tools / ".toolchain" / "oss-cad-suite" / "bin" / "openFPGALoader")
+    from compat.config import find_bin
+    exe = find_bin("openFPGALoader", tools)
     env = os.environ.copy()
     env["PATH"] = f"{tools/'.toolchain'/'oss-cad-suite'/'bin'}:{env.get('PATH','')}"
     r = subprocess.run([exe, "--detect"], capture_output=True, text=True, timeout=20, env=env)
@@ -97,7 +98,8 @@ def cmd_flash(args) -> int:
     import subprocess, os
     from compat.config import get as _cfg
     tools = _tools_dir()
-    exe = str(tools / ".toolchain" / "oss-cad-suite" / "bin" / "openFPGALoader")
+    from compat.config import find_bin
+    exe = find_bin("openFPGALoader", tools)
     env = os.environ.copy()
     env["PATH"] = f"{tools/'.toolchain'/'oss-cad-suite'/'bin'}:{env.get('PATH','')}"
     board = _cfg("board")
@@ -147,8 +149,8 @@ def cmd_build(args) -> int:
 
     files = " ".join(str(f) for f in rtl)
     steps = [
-        ("综合", ["yosys", "-p", f"read_verilog -sv {files}; synth_xilinx -family xc7 -top {top} -json {proj}/{top}.json"]),
-        ("布线", [str(tools/"nextpnr"/"build"/"nextpnr-himbaechel"), "--device", dev,
+        ("综合", [find_bin("yosys", tools), "-p", f"read_verilog -sv {files}; synth_xilinx -family xc7 -top {top} -json {proj}/{top}.json"]),
+        ("布线", [find_bin("nextpnr-himbaechel", tools), "--device", dev,
                  "--json", f"{proj}/{top}.json"] +
                  (["--vopt", f"xdc={xdc}"] if xdc else []) +
                  ["--vopt", f"fasm={proj}/{top}.fasm"]),

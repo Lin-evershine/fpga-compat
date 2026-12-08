@@ -30,6 +30,8 @@ def generate_xpr(project_dir: Path, top: str, part: str = "xc7a100tcsg324-1",
     rtl_dirs = [
         project_dir / "rtl",
         project_dir / "src",
+        project_dir / "top",
+        project_dir / "srcs",
         srcs_dir / "sources_1" / "new",
         srcs_dir / "sources_1",
     ]
@@ -45,7 +47,8 @@ def generate_xpr(project_dir: Path, top: str, part: str = "xc7a100tcsg324-1",
             rtl_files.append(f)
     sv_files = sorted((project_dir / "rtl").glob("*.sv")) if (project_dir / "rtl").exists() else []
     xdc_files = []
-    for d in (project_dir / "constrs", srcs_dir / "constrs_1" / "new", srcs_dir / "constrs_1"):
+    for d in (project_dir / "constrs", project_dir / "constraints",
+              project_dir / "constr", srcs_dir / "constrs_1" / "new", srcs_dir / "constrs_1"):
         if d.exists():
             xdc_files = sorted(d.glob("*.xdc"))
             if xdc_files:
@@ -225,7 +228,20 @@ def parse_xpr_files(path: Path) -> dict:
         p = p.replace("$PPRDIR", str(project_dir))
         p = p.replace("$PGENDIR", str(project_dir / f"{project_dir.name}.gen"))
         p = p.replace("$PCACHEDIR", str(project_dir / f"{project_dir.name}.cache"))
-        return Path(p)
+        result = Path(p)
+        if result.exists():
+            return result
+        # 回退 1：把 "$PPRDIR/../" 去掉（有些工程的 xpr 路径多跳一级）
+        if "/../" in p:
+            cand = Path(p.replace("/../", "/", 1))
+            if cand.exists():
+                return cand
+        # 回退 2：按文件名在工程目录里找
+        if p.startswith(str(project_dir)):
+            hits = list(project_dir.rglob(Path(p).name))
+            if len(hits) == 1:
+                return hits[0]
+        return result
 
     sources, constrs, sims, ips = [], [], [], []
     for fs in root.findall(".//FileSet"):

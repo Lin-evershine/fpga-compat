@@ -305,11 +305,16 @@ def gen_fifo_generator(name: str, width: int, depth: int,
 
 def gen_clk_wiz_multi(name: str, fin_mhz: float, outputs: list,
                       input_name: str = "clk_in1",
-                      reset_name: str = "resetn") -> str:
+                      reset_name: str = "resetn",
+                      reset_active_low: bool = True) -> str:
     """clk_wiz 多路输出等价实现。
 
     整数分频用分频器（无 MMCM），非整数用 MMCME2_BASE 原语。
     outputs: [{"fout_mhz": 25.0, "name": "clk_out1"}, ...]
+
+    reset_active_low 必须与原 IP 一致：MMCME2_BASE 的 RST 是**高有效**，
+    端口若是高有效（Vivado 的 `C_RESET_LOW=0`）就直接接，不能取反——
+    取反会让 RST 恒为 1，MMCM 永远复位、时钟不输出。
     """
     # 逐个判断是否整数分频
     plans = []
@@ -376,11 +381,14 @@ def gen_clk_wiz_multi(name: str, fin_mhz: float, outputs: list,
         lines.append("        .CLKOUT0_DUTY_CYCLE(0.5)")
         lines.append("    ) u_mmcm (")
         lines.append(f"        .CLKIN1({input_name}), .CLKFBIN(clkfb), .CLKFBOUT(clkfb),")
-        # MMCM 的 RST 是高有效；如果端口是 resetn（低有效）需要取反
-        if reset_name:
+        # MMCME2_BASE 的 RST 是高有效：低有效端口才取反，
+        # 高有效端口直接接（否则 RST 恒 1，时钟不出）
+        if not reset_name:
+            rst_expr = "1'b0"
+        elif reset_active_low:
             rst_expr = f"~{reset_name}"
         else:
-            rst_expr = "1'b0"
+            rst_expr = reset_name
         lines.append(f"        .LOCKED(locked), .RST({rst_expr}), .PWRDWN(1'b0),")
         conns = []
         for i, o in enumerate(outputs):
@@ -396,8 +404,10 @@ def gen_clk_wiz_multi(name: str, fin_mhz: float, outputs: list,
             lines.append(f"    // {p['name']}: {ratio} 分频")
             lines.append(f"    reg [{cnt_bits-1}:0] cnt_{p['name']};")
             lines.append(f"    reg {p['name']}_r;")
-            lines.append(f"    always @(posedge {input_name} or negedge {reset_name}) begin")
-            lines.append(f"        if (!{reset_name}) begin")
+            edge = "negedge" if reset_active_low else "posedge"
+            lvl = f"!{reset_name}" if reset_active_low else reset_name
+            lines.append(f"    always @(posedge {input_name} or {edge} {reset_name}) begin")
+            lines.append(f"        if ({lvl}) begin")
             lines.append(f"            cnt_{p['name']} <= 0;")
             lines.append(f"            {p['name']}_r <= 1'b0;")
             lines.append(f"        end else if (cnt_{p['name']} == {half} - 1) begin")

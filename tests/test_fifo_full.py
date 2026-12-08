@@ -7,12 +7,21 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from compat import ip_templates as T
 
-BASE = None
-for cand in (Path("/Users/linyuanqing/大肥鱼/.toolchain/oss-cad-suite/bin"),
-             Path("/opt/homebrew/bin")):
-    if (cand / "iverilog").exists() and (cand / "vvp").exists():
-        BASE = cand
-        break
+def _find_bin_dir(*names):
+    """优先 PATH，其次 ~/.toolchain/oss-cad-suite/bin 与 Homebrew。"""
+    import shutil
+    for n in names:
+        found = shutil.which(n)
+        if found:
+            return Path(found).parent
+    for cand in (Path.home() / ".toolchain/oss-cad-suite/bin",
+                 Path("/opt/homebrew/bin")):
+        if all((cand / n).exists() for n in names):
+            return cand
+    return None
+
+
+BASE = _find_bin_dir("iverilog", "vvp")
 IVERILOG = str(BASE / "iverilog") if BASE else "iverilog"
 VVP = str(BASE / "vvp") if BASE else "vvp"
 

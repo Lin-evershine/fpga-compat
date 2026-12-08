@@ -60,6 +60,7 @@ from PySide6.QtWidgets import (
     QTreeWidget, QTreeWidgetItem, QTextEdit, QTextBrowser, QSplitter,
     QFileDialog, QMessageBox, QLabel, QPushButton, QTabWidget, QPlainTextEdit,
     QDialog, QToolButton, QMenu, QMenuBar, QFrame,
+    QTableWidget, QTableWidgetItem, QHeaderView, QDialogButtonBox, QCheckBox,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -128,6 +129,89 @@ class CollapsibleBar(QWidget):
         on_menu = menu.rect().contains(menu.mapFromGlobal(cursor))
         if not on_btn and not on_menu:
             menu.hide()
+class _BramFixDialog(QDialog):
+    """逐条勾选要自动修复的「复位清零循环」。
+
+    每一项单独一行、单独勾选——因为静态审查可能有漏判，
+    个别项可能不该删，必须让用户逐条确认。
+    """
+
+    def __init__(self, items, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("发现 BRAM 阻塞写法")
+        self.resize(820, 420)
+        self._items = list(items)
+
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel(
+            f"检测到 {len(self._items)} 处「复位初始化长循环」"
+            "（复位时用 for 循环遍历整个存储阵列清零）。\n"
+            "它们会让存储器无法映射成 BRAM：触发器数量暴涨、布局布线变慢甚至失败。\n"
+            "勾选要自动删除的项（会先备份为 *.bak_bram，可随时还原）："))
+
+        self.table = QTableWidget(len(self._items), 4)
+        self.table.setHorizontalHeaderLabels(["修复", "位置", "存储器", "审查结论"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setAlternatingRowColors(True)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(3, QHeaderView.Stretch)
+        # 用真正的 QCheckBox 控件：QTableWidgetItem 的原生 checkbox 在
+        # macOS 风格下会只渲染第一行，必须用 setCellWidget 才稳定显示。
+        self._checks: list[QCheckBox] = []
+        for row, it in enumerate(self._items):
+            holder = QWidget()
+            hb = QHBoxLayout(holder)
+            hb.setContentsMargins(0, 0, 0, 0)
+            hb.setAlignment(Qt.AlignCenter)
+            cb = QCheckBox()
+            cb.setChecked(True)
+            hb.addWidget(cb)
+            self.table.setCellWidget(row, 0, holder)
+            self._checks.append(cb)
+            self.table.setItem(row, 1, QTableWidgetItem(f"{it.file.name}:{it.line}"))
+            self.table.setItem(row, 2,
+                                QTableWidgetItem(f"{it.mem_name}[0..{it.depth_expr})"))
+            self.table.setItem(row, 3, QTableWidgetItem(it.reason))
+        self.table.setRowHeight(0, max(self.table.rowHeight(0), 30))
+        lay.addWidget(self.table)
+
+        warn = QLabel(
+            "⚠️ 该审查基于静态模式匹配，可能有漏洞。"
+            "拿不准的项请取消勾选，改用手工确认。")
+        warn.setStyleSheet("color: #b45309; padding: 4px 0;")
+        lay.addWidget(warn)
+
+        btns = QHBoxLayout()
+        all_btn = QPushButton("全选")
+        all_btn.clicked.connect(lambda: self._set_all(True))
+        none_btn = QPushButton("全不选")
+        none_btn.clicked.connect(lambda: self._set_all(False))
+        btns.addWidget(all_btn)
+        btns.addWidget(none_btn)
+        btns.addStretch()
+        bb = QDialogButtonBox()
+        fix_btn = bb.addButton("修复勾选项", QDialogButtonBox.AcceptRole)
+        fix_btn.setDefault(True)
+        skip_btn = bb.addButton("全部跳过", QDialogButtonBox.RejectRole)
+        skip_btn.setToolTip("不改任何文件，稍后自己手工处理")
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        btns.addWidget(bb)
+        lay.addLayout(btns)
+
+    def _set_all(self, on: bool):
+        for cb in self._checks:
+            cb.setChecked(on)
+
+    def selected(self) -> list:
+        """返回勾选的项（按表格顺序）。"""
+        return [it for it, cb in zip(self._items, self._checks)
+                if cb.isChecked()]
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -327,10 +411,21 @@ class MainWindow(QMainWindow):
         if not f:
             return
         from compat.xpr import parse_xpr_files
+        # 先清空旧工程状态（解析失败时不能沿用）
+        self._xpr_info = None
+        self.project_root = None
+        self.top_module = None
+        self._refresh_tree()
+        self.outline.clear()
         try:
             info = parse_xpr_files(Path(f))
+            if not info.get("sources") and not info.get("constrs"):
+                raise ValueError(
+                    "这个 .xpr 里没有可用的源文件（路径可能不对，\n"
+                    "或者工程没有添加文件）")
         except Exception as e:
             QMessageBox.warning(self, t("msg_open_failed"), str(e))
+            self.log.append(f"[工程] 打开失败: {f} — {e}")
             return
         self.project_root = info["project_dir"]
         self._xpr_info = info
@@ -383,6 +478,151 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QMessageBox.warning(self, t("msg_save_failed"), str(e))
 
+    def _prepare_nextpnr_xdc(self) -> Path | None:
+        """生成 nextpnr 用的约束文件（临时目录，不动工程里的 .xdc）。
+
+        - 合并用户所有 .xdc
+        - 自动为 clk_wiz 输出补 create_clock（Vivado 会自动建，nextpnr 不会）
+        """
+        xs = self._project_constrs()
+        if not xs:
+            return None
+
+        clocks = []
+        info = getattr(self, "_xpr_info", None)
+        if info:
+            from compat.xci import is_clk_wiz, parse_clk_wiz
+            ip_clock_ports = {}
+            for xci in info.get("ips", []):
+                try:
+                    if not xci.exists() or not is_clk_wiz(str(xci)):
+                        continue
+                    parsed = parse_clk_wiz(str(xci))
+                except Exception:
+                    continue
+                if not parsed:
+                    continue
+                ip_clock_ports[xci.stem] = parsed.get("outputs", [])
+            if ip_clock_ports:
+                from compat.constraints import find_clock_net
+                clocks = find_clock_net(self._project_sources(), ip_clock_ports)
+
+        from compat.constraints import write_temp_xdc
+        try:
+            path, applied = write_temp_xdc(xs, clocks)
+        except Exception as exc:
+            self.log.append(f"[约束] 适配失败，直接用原约束：{exc}")
+            return xs[0] if len(xs) == 1 else None
+
+        if applied:
+            detail = "、".join(f"{c.net}={c.freq_mhz:g}MHz" for c in applied)
+            self.log.append(f"[约束] 已为 MMCM 输出补时序：{detail}")
+        else:
+            self.log.append("[约束] 未发现需要补时序的 MMCM 输出")
+        self._temp_xdc = path
+        return path
+
+    def _check_bram_blockers(self) -> bool:
+        """综合前扫描「复位时用 for 循环清空整个存储阵列」的写法，并可自动修复。
+
+        检测到可安全删除的清零循环时弹窗询问；点「修复」则备份原文件后
+        删掉对应行（备份名 *.bak_bram）。返回 True = 继续，False = 用户停止。
+        实验数据（lab12）：两个 FIFO 的清零循环让网表多了 18000 个触发器，
+        布局布线从 52 秒变成跑不完。
+        """
+        try:
+            from compat.memreset import analyze_project
+            sources = [f for f in self._project_sources() if f.suffix in (".v", ".sv")]
+            items = [i for i in analyze_project(sources) if i.removable]
+        except Exception as exc:
+            self.log.append(f"[BRAM] 检查跳过：{exc}")
+            return True
+
+        if not items:
+            return True
+
+        self.log.append(
+            f"[BRAM] 检测到 {len(items)} 处可能的「复位初始化长循环」"
+            "——复位时用 for 循环遍历整个存储阵列清零：")
+        for it in items:
+            self._log_file_link(
+                it.file, it.line, f"{it.mem_name}[0..{it.depth_expr})")
+
+        dlg = _BramFixDialog(items, self)
+        if dlg.exec() != QDialog.Accepted:
+            self.log.append("  已全部跳过（未改任何文件）。")
+            self.log.append(
+                "  ⚠️ 该审查基于静态模式匹配，可能有漏洞；"
+                "若误删，该存储器复位后可能读到未知值。")
+            return True
+
+        chosen = dlg.selected()
+        if not chosen:
+            self.log.append("  没有勾选任何项（未改任何文件）。")
+            return True
+
+        from compat.memreset import autofix_file
+        total = 0
+        for f in {it.file for it in chosen}:
+            lines = {it.line for it in chosen if it.file == f}
+            bak, n = autofix_file(f, lines)
+            if bak and n:
+                total += n
+                self.log.append(
+                    f"  已修复 {f.name}：删除 {n} 行（备份 → {bak.name}）")
+        self.log.append(
+            f"[BRAM] 共删除 {total} 行，继续综合（触发器数量应大幅减少）。")
+        self.log.append(
+            "  ⚠️ 该审查基于静态模式匹配，可能有漏洞；"
+            "如发现功能异常，用 *.bak_bram 备份还原。")
+        return True
+
+    def _check_async_reads(self) -> None:
+        """扫描组合异步读的存储阵列（Vivado 可能推成 BRAM 后读晚一拍）。
+
+        只提示不改文件：这是「综合器推断差异」，同一 RTL 在 Yosys 路径
+        通常正常、在 Vivado 侧才暴露（BRAM 只有同步读，综合器插寄存器
+        把异步读变同步读，下游拿到上一拍的旧值）。
+        """
+        try:
+            from compat.memasyncread import analyze_project
+            sources = [f for f in self._project_sources()
+                       if f.suffix in (".v", ".sv")]
+            items = [i for i in analyze_project(sources)
+                     if not i.declared_distributed]
+        except Exception as exc:
+            self.log.append(f"[BRAM] 异步读检查跳过：{exc}")
+            return
+        if not items:
+            return
+        self.log.append(
+            f"[BRAM] 另有 {len(items)} 处组合异步读的存储阵列"
+            "（Vivado 可能推成 BRAM 后读晚一拍；Yosys 路径通常不受影响）：")
+        for it in items:
+            self._log_file_link(
+                it.file, it.line,
+                f"{it.out_name} = {it.mem_name}[{it.index}]")
+        self.log.append(
+            "  若目标综合器是 Vivado 且出现读旧值/恒 0，给该数组加 "
+            '(* ram_style = "distributed" *) 强制 LUTRAM（不改功能语义）。')
+
+    def _prepare_meminit_sources(self, rtl: list[Path]) -> list[Path]:
+        """把参数化 $readmemh 固定成绝对路径（临时副本，原文件不动）。
+
+        Yosys 的 $readmemh 在 AST 解析阶段执行，那时层次化参数覆盖还没发生，
+        `if (INIT_FILE != "") $readmemh(INIT_FILE, mem)` 会被常数折叠掉——
+        BRAM 的 INIT 全零，程序 ROM 空。Vivado 先 elaborate 再综合，没这问题。
+        """
+        try:
+            from compat.meminit import patch_sources
+            patched, logs = patch_sources(rtl, self.project_root)
+            for line in logs:
+                self.log.append(line)
+            return patched
+        except Exception as exc:
+            self.log.append(f"[初始化] $readmemh 路径适配跳过：{exc}")
+            return rtl
+
     def _check_ip_replacements(self) -> bool:
         """实现前检查：有没有可替换但还没生成 .v 的 IP。
 
@@ -400,8 +640,9 @@ class MainWindow(QMainWindow):
         for xci in ips:
             if not xci.exists():
                 continue
-            if xci.with_suffix(".v").exists():
-                continue
+            v = xci.with_suffix(".v")
+            if v.exists() and self._is_our_verilog(v):
+                continue    # 已经是本鱼生成的替代品
             if (is_blk_mem_gen(str(xci)) or is_clk_wiz(str(xci))
                     or is_fifo_generator(str(xci))):
                 pending.append(xci)
@@ -433,6 +674,15 @@ class MainWindow(QMainWindow):
         if fail:
             QMessageBox.warning(self, "部分失败", "\n".join(fail))
         return True
+
+    @staticmethod
+    def _is_our_verilog(v: Path) -> bool:
+        """判断 .v 是否由 fpga-compat 生成（而不是 Vivado 的包装）。"""
+        try:
+            head = v.read_text(encoding="utf-8", errors="replace")[:500]
+        except Exception:
+            return False
+        return "由 fpga-compat 自动生成" in head
 
     def _project_sources(self) -> list[Path]:
         """工程源文件：优先 .xpr 列表，否则 rtl/。"""
@@ -553,8 +803,11 @@ class MainWindow(QMainWindow):
         if is_clk_wiz(str(xci)):
             p = parse_clk_wiz(str(xci))
             try:
-                code = T.gen_clk_wiz_multi(xci.stem, p["fin_mhz"], p["outputs"],
-                                           reset_name=p.get("reset_name", "reset"))
+                code = T.gen_clk_wiz_multi(
+                    xci.stem, p["fin_mhz"], p["outputs"],
+                    input_name=p.get("input_name", "clk_in1"),
+                    reset_name=p.get("reset_name", "reset"),
+                    reset_active_low=p.get("reset_active_low", False))
             except Exception as e:
                 QMessageBox.warning(self, "生成失败", f"clk_wiz 转换失败：{e}")
                 return
@@ -1350,15 +1603,19 @@ Only Nexys A7-100T (xc7a100tcsg324-1) is supported.
         if not top:
             QMessageBox.information(self, "提示", "找不到顶层模块（rtl/ 下没有 .v）")
             return
+        if not self._check_bram_blockers():
+            return
+        self._check_async_reads()
         if not self._check_ip_replacements():
             return
         rtl = self._project_sources()
         if not rtl:
             QMessageBox.information(self, "提示", "没有源文件")
             return
+        rtl = self._prepare_meminit_sources(rtl)
         files = " ".join(f'"{p}"' for p in rtl)
         cmd = ["bash", "-c",
-               f"yosys -p 'read_verilog -sv {files}; synth_xilinx -family xc7 -top {top} -json {top}.json'"]
+               f"yosys -p 'read_verilog -sv -unroll-limit 1000000 {files}; synth_xilinx -family xc7 -top {top}; flatten; json -o {top}.json'"]
         self._run_tool(cmd, "综合")
 
     def on_genbit(self):
@@ -1370,25 +1627,20 @@ Only Nexys A7-100T (xc7a100tcsg324-1) is supported.
         if not top:
             QMessageBox.information(self, "提示", "找不到顶层模块")
             return
+        if not self._check_bram_blockers():
+            return
+        self._check_async_reads()
         if not self._check_ip_replacements():
             return
         rtl = self._project_sources()
         if not rtl:
             QMessageBox.information(self, "提示", "没有源文件")
             return
-        xs = self._project_constrs()
-        if not xs:
+        rtl = self._prepare_meminit_sources(rtl)
+        xdc = self._prepare_nextpnr_xdc()
+        if not xdc:
             QMessageBox.information(self, "提示", "找不到 .xdc 约束文件")
             return
-        if len(xs) == 1:
-            xdc = xs[0]
-        else:
-            # 多个约束：合并成一个临时文件
-            merged = self.project_root / ".merged_constrs.xdc"
-            merged.write_text("\n".join(f.read_text(encoding="utf-8", errors="replace") for f in xs),
-                              encoding="utf-8")
-            xdc = merged
-            self.log.append(f"[工程] 合并了 {len(xs)} 个约束文件")
 
         from compat.config import get as _cfg
         DEV = _cfg("device"); FAM = _cfg("prjxray_family")
@@ -1396,18 +1648,19 @@ Only Nexys A7-100T (xc7a100tcsg324-1) is supported.
         files = " ".join(f'"{p}"' for p in rtl)
         proj = self.project_root
         script = f"""
-set -e
+set -eo pipefail
 cd '{proj}'
 export PATH="{root}/.toolchain/oss-cad-suite/bin:$PATH"
 export PYTHONPATH="{root}/.pylib:{root}/prjxray:$PYTHONPATH"
 export CCACHE_DIR="{root}/.ccache"
 
 echo "=== [1/5] Yosys 综合 ==="
-yosys -p "read_verilog -sv {files}; synth_xilinx -family xc7 -top {top} -json {top}.json" 2>&1 | tail -3
+yosys -p "read_verilog -sv -unroll-limit 1000000 {files}; synth_xilinx -family xc7 -top {top}; flatten; json -o {top}.json" 2>&1 | tail -3
+[ -f "{top}.json" ] || {{ echo "ERROR: 综合失败，没有生成 {top}.json"; exit 1; }}
 
 echo "=== [2/5] nextpnr 布局布线 ==="
 {root}/nextpnr/build/nextpnr-himbaechel --device xc7a100tcsg324-1 \
-    --json {top}.json --vopt xdc="{xdc}" --vopt fasm={top}.fasm --report {top}.rpt 2>&1 | grep -E "Max frequency|error" | tail -3
+    --json {top}.json --vopt xdc="{xdc}" --vopt fasm={top}.fasm --report {top}.rpt 2>&1 | grep -iE "max frequency|error|warning|fail" | tail -10
 
 echo "=== [3/5] FASM -> frames ==="
 python3 {root}/prjxray/utils/fasm2frames.py --db-root {root}/prjxray-db/artix7 \

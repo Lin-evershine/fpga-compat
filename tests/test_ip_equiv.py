@@ -7,14 +7,21 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from compat import ip_templates as T
 
-IVERILOG = None
-VVP = None
-for base in (Path("/Users/linyuanqing/大肥鱼/.toolchain/oss-cad-suite/bin"),
-             Path("/opt/homebrew/bin")):
-    if (base / "iverilog").exists() and (base / "vvp").exists():
-        IVERILOG = str(base / "iverilog")
-        VVP = str(base / "vvp")
-        break
+def _find_tool(name):
+    """优先 PATH，其次 ~/.toolchain/oss-cad-suite/bin 与 Homebrew。"""
+    import shutil
+    found = shutil.which(name)
+    if found:
+        return found
+    for cand in (Path.home() / ".toolchain/oss-cad-suite/bin" / name,
+                 Path("/opt/homebrew/bin") / name):
+        if cand.exists():
+            return str(cand)
+    return None
+
+
+IVERILOG = _find_tool("iverilog")
+VVP = _find_tool("vvp")
 if not IVERILOG:
     import shutil
     IVERILOG = shutil.which("iverilog")
@@ -211,12 +218,7 @@ def test_clk_wiz_mmcm():
 def test_clk_wiz_mmcm_synth():
     """MMCM 版能被 Yosys 综合（语法/原语合法）。"""
     import subprocess as sp
-    yosys = None
-    for cand in (Path("/Users/linyuanqing/大肥鱼/.toolchain/oss-cad-suite/bin/yosys"),
-                 Path("/opt/homebrew/bin/yosys")):
-        if cand.exists():
-            yosys = str(cand)
-            break
+    yosys = _find_tool("yosys")
     if not yosys:
         print("[clk_wiz MMCM 综合] SKIP（没有 yosys）")
         return True

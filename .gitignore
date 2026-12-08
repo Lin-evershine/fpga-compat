@@ -26,3 +26,6 @@ prjxray-db/
 *.vvp
 .DS_Store
 *.DS_Store
+
+# PyInstaller 缓存（打包时重定向到这里，避免写用户目录）
+.pyinstaller_cache/

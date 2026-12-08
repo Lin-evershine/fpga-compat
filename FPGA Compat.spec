@@ -1,9 +1,16 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
+
+# 依赖可能装在用户目录的 .pylib（而非 site-packages），需显式加入搜索路径。
+# 用环境变量 FPGA_COMPAT_PYLIB 覆盖；默认 ~/.pylib，不存在就留空。
+_pylib = os.environ.get("FPGA_COMPAT_PYLIB") or os.path.join(
+    os.path.expanduser("~"), ".pylib")
+_EXTRA_PATHS = [_pylib] if os.path.isdir(_pylib) else []
 
 
 a = Analysis(
     ['gui/main.py'],
-    pathex=['/Users/linyuanqing/大肥鱼/.pylib'],
+    pathex=_EXTRA_PATHS,
     binaries=[],
     datas=[('compat', 'compat'), ('gui', 'gui')],
     hiddenimports=[],

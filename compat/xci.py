@@ -125,68 +125,174 @@ def is_blk_mem_gen(path: str) -> bool:
 
 
 def parse_clk_wiz(path: str) -> dict | None:
-    """解析 clk_wiz 的 .xci。
+    """解析 clk_wiz 的 .xci，返回接口全集与每个输出的频率。
 
-    返回 {fin_mhz, outputs: [{fout_mhz, name}], input_name, reset_name}。
+    ## 为什么频率必须用物理参数算
+
+    Vivado 的文本频率字段在 IP 未重新生成/被手改时会互相矛盾：
+    lab12 实测 `CLKOUT1_ACTUAL_FREQ=100`、`OUT_FREQ=25`、`REQUESTED=25`，
+    而 MMCM 物理参数 MULT_F=9.125 / DIVCLK=1 / CLKIN1=10ns（100MHz）
+    → VCO=912.5MHz，`CLKOUT1_DIVIDE=1` → 真实 912.5MHz。三个文本全错。
+
+    所以：**物理参数优先**
+        fout = fin × CLKFBOUT_MULT_F / DIVCLK_DIVIDE / CLKOUT{i}_DIVIDE(_F)
+    文本字段只作交叉校验，冲突时记 warning。
+
+    ## 编号规则
+
+    - 参数 0-based：`C_CLKOUT0_*` .. `C_CLKOUT7_*`
+    - 端口 1-based：`clk_out1` .. `clk_out8`
+    - `C_NUM_OUT_CLKS` 决定真正存在几个输出（lab12 = 1）
+
+    返回 dict（含 interface 全集、outputs、unused_outputs、warnings）；
+    不是 clk_wiz 或无有效输入频率时返回 None。
     """
     import re
     from pathlib import Path
+
     txt = Path(path).read_text(encoding="utf-8", errors="replace")
     if "clk_wiz" not in txt:
         return None
 
-    def get(key: str) -> str | None:
-        m = re.search(r'referenceId="MODELPARAM_VALUE\.' + key + r'">([^<]*)<', txt)
-        return m.group(1) if m else None
+    # 精确判型：componentRef name 必须是 clk_wiz
+    m = re.search(r'componentRef[^>]*name="([^"]+)"', txt)
+    if not m or m.group(1) != "clk_wiz":
+        return None
 
-    period = get("C_MMCM_CLKIN1_PERIOD") or get("C_PRIM_IN_FREQ")
-    if not period:
+    params: dict[str, str] = {}
+    for mm in re.finditer(
+            r'referenceId="MODELPARAM_VALUE\.([A-Z0-9_]+)">([^<]*)<', txt):
+        params[mm.group(1)] = mm.group(2).strip()
+
+    def fnum(key: str) -> float | None:
+        raw = params.get(key)
+        if not raw:
+            return None
+        try:
+            v = float(raw)
+        except ValueError:
+            return None
+        return v if v > 0 else None
+
+    # ---- 输入频率 ----
+    fin = fnum("C_PRIM_IN_FREQ")
+    period = fnum("C_MMCM_CLKIN1_PERIOD")
+    if fin is None and period:
+        fin = 1000.0 / period
+    if fin is None or fin <= 0:
         return None
-    try:
-        if get("C_MMCM_CLKIN1_PERIOD"):
-            fin = 1000.0 / float(period)
-        else:
-            fin = float(period)       # PRIM_IN_FREQ 是 MHz
-    except ValueError:
-        return None
+
+    warnings: list[str] = []
+    if fin and period and abs(fin - 1000.0 / period) > 0.01:
+        warnings.append(
+            f"C_PRIM_IN_FREQ={fin} 与 CLKIN1_PERIOD={period}ns "
+            f"({1000.0 / period:.3f}MHz) 矛盾，用前者")
+
+    # ---- VCO ----
+    mult = fnum("C_MMCM_CLKFBOUT_MULT_F")
+    divclk = fnum("C_MMCM_DIVCLK_DIVIDE") or 1.0
+    vco = (fin * mult / divclk) if mult else None
+
+    # ---- 输出个数（C_NUM_OUT_CLKS 才是权威）----
+    n_out = 1
+    raw_n = params.get("C_NUM_OUT_CLKS")
+    if raw_n:
+        try:
+            n_out = int(float(raw_n))
+        except ValueError:
+            pass
+    n_out = max(1, min(8, n_out))
 
     outputs = []
-    # Vivado 的编号从 CLKOUT1 开始
-    for i in range(1, 9):
-        used = get(f"C_CLKOUT{i}_USED")
-        freq = get(f"C_CLKOUT{i}_REQUESTED_OUT_FREQ")
-        # CLKOUT1 总是存在（默认输出），CLKOUT2+ 需要 USED=1
-        if i == 1 or (used and used.strip() == "1"):
-            if freq:
-                try:
-                    outputs.append({"fout_mhz": float(freq), "name": f"clk_out{i}"})
-                except ValueError:
-                    pass
-    if not outputs:
-        # 回退：用 MMCM 参数算 CLKOUT0
-        mult = get("C_MMCM_CLKFBOUT_MULT_F")
-        div = get("C_MMCM_CLKOUT0_DIVIDE_F")
-        if mult and div:
-            try:
-                outputs.append({"fout_mhz": fin * float(mult) / float(div),
-                                "name": "clk_out1"})
-            except ValueError:
-                pass
+    for i in range(n_out):                       # 只有前 n_out 个输出存在
+        port = f"clk_out{i + 1}"                  # 端口 1-based
+        used_raw = params.get(f"C_CLKOUT{i}_USED")
+        if used_raw is not None and used_raw != "1":
+            continue                              # 显式标了不用就跳过
+
+        # 物理频率
+        div = fnum(f"C_MMCM_CLKOUT{i}_DIVIDE_F") or fnum(f"C_MMCM_CLKOUT{i}_DIVIDE")
+        phys = (vco / div) if (vco and div) else None
+
+        # 文本字段（仅交叉校验/后备）
+        texts: dict[str, float] = {}
+        for key in ("ACTUAL_FREQ", "OUT_FREQ", "REQUESTED_OUT_FREQ"):
+            v = fnum(f"C_CLKOUT{i}_{key}")
+            if v:
+                texts[key] = v
+
+        if phys:
+            fout, source = phys, "physical"
+            bad = [f"{k}={v:g}" for k, v in texts.items()
+                   if abs(v - phys) > max(0.01, phys * 0.001)]
+            if bad:
+                warnings.append(
+                    f"{port}: 物理值 {phys:.3f}MHz 与文本字段 "
+                    f"{'、'.join(bad)} 矛盾，用物理值")
+        elif texts:
+            # 没有 MMCM 物理参数（如 PLL 另一套参数），退回文本
+            for key, src in (("ACTUAL_FREQ", "actual"),
+                             ("OUT_FREQ", "out"),
+                             ("REQUESTED_OUT_FREQ", "requested")):
+                if key in texts:
+                    fout, source = texts[key], src
+                    break
+            else:
+                continue
+        else:
+            continue
+
+        outputs.append({
+            "port": port,
+            "name": port,
+            "fout_mhz": round(fout, 4),
+            "used": True,
+            "freq_source": source,
+        })
+
     if not outputs:
         return None
 
-    # Vivado clk_wiz 默认低有效复位（端口名 resetn）
-    reset_name = "reset" if get("C_RESET_ACTIVE_LOW") == "0" else "resetn"
+    # ---- 端口全集 ----
+    input_name = params.get("C_PRIMARY_PORT") or "clk_in1"
+    reset_low = params.get("C_RESET_LOW") == "1"
+    reset_name = params.get("C_RESET_PORT") or ("resetn" if reset_low else "reset")
+    locked_name = params.get("C_LOCKED_PORT") or "locked"
+
+    interface = {input_name: "input", reset_name: "input",
+                 locked_name: "output"}
+    for o in outputs:
+        interface[o["port"]] = "output"
+
+    unused = [f"clk_out{i + 1}" for i in range(n_out)
+              if f"clk_out{i + 1}" not in {o["port"] for o in outputs}]
+
     return {
-        "fin_mhz": fin,
-        "outputs": outputs,
-        "input_name": "clk_in1" if get("C_PRIM_SOURCE") != "No buffer" else "clk_in1",
+        "module": Path(path).stem,
+        "component": "clk_wiz",
+        "fin_mhz": round(fin, 4),
+        "vco_mhz": round(vco, 3) if vco else None,
+        "input_name": input_name,
         "reset_name": reset_name,
+        "reset_active_low": reset_low,
+        "locked_name": locked_name,
+        "outputs": outputs,
+        "unused_outputs": unused,
+        "ports": interface,
+        "warnings": warnings,
     }
 
 
 def is_clk_wiz(path: str) -> bool:
-    return parse_clk_wiz(path) is not None
+    """精确判断：componentRef name == clk_wiz（不靠子串，避免误判 BRAM 等）。"""
+    try:
+        from pathlib import Path
+        import re
+        txt = Path(path).read_text(encoding="utf-8", errors="replace")
+        m = re.search(r'componentRef[^>]*name="([^"]+)"', txt)
+        return bool(m and m.group(1) == "clk_wiz")
+    except Exception:
+        return False
 
 
 def is_fifo_generator(path: str) -> bool:

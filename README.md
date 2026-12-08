@@ -57,6 +57,22 @@ or let the tool do it automatically before synthesis/bitstream):
 **Auto-replacement**: before synthesis or bitstream generation, the tool checks for
 un-replaced `.xci` files and offers "stop" or "replace all".
 
+### Auto-update
+
+The app checks the GitHub release feed ~2.5 s after launch. When a newer
+version exists it shows a dialog with the release notes and size; confirming
+downloads the package in the background (with progress and cancel), then
+replaces itself and relaunches.
+
+Two details worth knowing:
+
+- **No `xattr -cr` needed.** Only files downloaded *by a browser* carry the
+  `com.apple.quarantine` attribute that Gatekeeper checks. Downloads performed
+  by the app itself do not, so the replaced bundle launches directly.
+- **The check is cached for 24 h.** Unauthenticated GitHub API calls are
+  limited to 60/h per IP; startup checks are silent on failure and only the
+  manual *Help → Check for updates…* reports the reason (network vs. rate limit).
+
 ### Memory inference checks
 
 Before synthesis / bitstream generation, the tool scans for three classes of

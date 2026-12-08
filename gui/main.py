@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 # 允许直接运行 gui/main.py（把项目根加入 sys.path）
@@ -53,14 +54,16 @@ def _find_tools():
 
 TOOLS = _find_tools()
 
-from PySide6.QtCore import Qt, QProcess, QSize, QEvent
-from PySide6.QtGui import QAction, QIcon
+from PySide6.QtCore import (Qt, QProcess, QSize, QEvent, QThread, QTimer,
+                            Signal, QUrl)
+from PySide6.QtGui import QAction, QIcon, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QTreeWidget, QTreeWidgetItem, QTextEdit, QTextBrowser, QSplitter,
     QFileDialog, QMessageBox, QLabel, QPushButton, QTabWidget, QPlainTextEdit,
     QDialog, QToolButton, QMenu, QMenuBar, QFrame,
     QTableWidget, QTableWidgetItem, QHeaderView, QDialogButtonBox, QCheckBox,
+    QProgressDialog,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -212,6 +215,33 @@ class _BramFixDialog(QDialog):
                 if cb.isChecked()]
 
 
+class _UpdateDownloadWorker(QThread):
+    """后台下载 + 解压新的 .app（不阻塞 UI）。"""
+
+    progress = Signal(int, int)      # (已下载字节, 总字节)
+    done = Signal(object)            # 解压出的 .app 路径
+    failed = Signal(str)
+
+    def __init__(self, info, dest: Path, work_dir: Path, parent=None):
+        super().__init__(parent)
+        self._info = info
+        self._dest = dest
+        self._work = work_dir
+
+    def run(self):
+        from compat import updater
+        try:
+            updater.download_asset(
+                self._info, self._dest,
+                progress=lambda d, t: self.progress.emit(d, t))
+            if self.isInterruptionRequested():
+                return
+            app = updater.extract_app(self._dest, self._work / "stage")
+            self.done.emit(app)
+        except Exception as exc:                 # noqa: BLE001
+            self.failed.emit(str(exc))
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -254,6 +284,8 @@ class MainWindow(QMainWindow):
         self.act_rm_file = QAction(t("remove_file"), self, triggered=self.on_remove_file)
         self.act_quit = QAction(t("quit"), self, shortcut="Ctrl+Q", triggered=self.close)
         self.act_help = QAction(t("help"), self, shortcut="F1", triggered=self.on_help)
+        self.act_update = QAction("检查更新…", self,
+                                  triggered=lambda: self._check_updates(manual=True))
         self.act_lang_zh = QAction("中文", self, triggered=lambda: self.on_set_lang("zh"))
         self.act_lang_en = QAction("English", self, triggered=lambda: self.on_set_lang("en"))
         # action -> i18n key（切换语言时重设文本）
@@ -300,6 +332,7 @@ class MainWindow(QMainWindow):
 
         m_help = mb.addMenu(t("menu_help"))
         m_help.addAction(self.act_help)
+        m_help.addAction(self.act_update)
         m_lang = m_help.addMenu(t("menu_lang"))
         m_lang.addAction(self.act_lang_zh)
         m_lang.addAction(self.act_lang_en)
@@ -336,6 +369,10 @@ class MainWindow(QMainWindow):
         self.log.setOpenExternalLinks(False)
         self.log.anchorClicked.connect(self._on_log_link)
         self.log.append("[FPGA Compat] 就绪。打开工程开始。")
+
+        self._update_worker = None
+        # 启动 2.5 秒后检查更新（不阻塞启动，也不打扰立即操作）
+        QTimer.singleShot(2500, lambda: self._check_updates(manual=False))
         right.addWidget(self.log)
         right.setSizes([600, 200])
 
@@ -605,6 +642,150 @@ class MainWindow(QMainWindow):
         self.log.append(
             "  若目标综合器是 Vivado 且出现读旧值/恒 0，给该数组加 "
             '(* ram_style = "distributed" *) 强制 LUTRAM（不改功能语义）。')
+
+    # ---------- 自动更新 ----------
+
+    def _app_bundle(self) -> Path | None:
+        """frozen 模式下返回 .app 路径；开发模式返回 None。
+
+        开发模式（python gui/main.py）没有 .app 可替换，只提示去网页下载。
+        """
+        if not getattr(sys, "frozen", False):
+            return None
+        for cand in Path(sys.executable).parents:
+            if cand.suffix == ".app":
+                return cand
+        return None
+
+    def _check_updates(self, manual: bool = False) -> None:
+        """检查 GitHub Release。
+
+        自动检查（启动时）失败静默；手动检查才提示原因。
+        结果缓存 24 小时——未认证 API 限 60 次/小时，频繁重启会撞限流。
+        """
+        from compat import updater
+        from compat import __version__
+
+        if self._update_worker is not None:
+            return
+        try:
+            res = updater.check_latest(use_cache=not manual)
+        except Exception as exc:                       # noqa: BLE001
+            if manual:
+                QMessageBox.warning(self, "检查更新", f"检查失败：{exc}")
+            return
+
+        if not res.has_update:
+            if manual:
+                QMessageBox.information(self, "检查更新",
+                                        f"{res.message()}\n\n当前版本 {__version__}")
+            return
+
+        info = res.info
+        bundle = self._app_bundle()
+        if bundle is None:
+            if manual:
+                QMessageBox.information(
+                    self, "发现新版本",
+                    f"{info.tag} 可用（当前 {__version__}）。\n\n"
+                    f"开发模式下不自动替换，请到网页下载：\n{info.html_url}")
+            return
+
+        summary = (info.body or "").strip()
+        if len(summary) > 400:
+            summary = summary[:400] + "…"
+
+        box = QMessageBox(self)
+        box.setWindowTitle("发现新版本")
+        box.setIcon(QMessageBox.Information)
+        box.setText(f"新版本 {info.tag} 可用（当前 {__version__}）")
+        box.setInformativeText(
+            f"{summary}\n\n下载大小：{info.size_text()}\n\n"
+            "确认后会自动下载、退出并重启为新版本，"
+            "不需要手动执行任何命令。")
+        btn_install = box.addButton("下载并安装", QMessageBox.AcceptRole)
+        btn_web = box.addButton("打开网页", QMessageBox.ActionRole)
+        box.addButton("以后再说", QMessageBox.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is btn_web:
+            QDesktopServices.openUrl(QUrl(info.html_url))
+            return
+        if clicked is not btn_install:
+            return
+        self._start_download(info)
+
+    def _start_download(self, info) -> None:
+        """后台下载并在完成后触发替换。"""
+        work = Path(tempfile.mkdtemp(prefix="fpga-compat-update-"))
+        dest = work / (info.asset_name or "update.tar.gz")
+
+        dlg = QProgressDialog(f"正在下载 {info.tag}…", "取消", 0, 100, self)
+        dlg.setWindowTitle("更新")
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.setAutoClose(False)
+        dlg.setAutoReset(False)
+        dlg.setValue(0)
+
+        worker = _UpdateDownloadWorker(info, dest, work, self)
+
+        def on_progress(done: int, total: int) -> None:
+            if total:
+                dlg.setValue(int(done * 100 / total))
+                dlg.setLabelText(
+                    f"正在下载 {info.tag}…  {done / 1048576:.0f} / "
+                    f"{total / 1048576:.0f} MB")
+            else:
+                dlg.setLabelText(f"正在下载 {info.tag}…  {done / 1048576:.0f} MB")
+
+        def on_failed(msg: str) -> None:
+            self._update_worker = None
+            dlg.close()
+            self.log.append(f"[更新] 下载失败：{msg}")
+            QMessageBox.warning(self, "下载失败",
+                                f"更新下载失败：\n{msg}\n\n"
+                                "可以稍后从网页手动下载。")
+
+        def on_done(app_path) -> None:
+            self._update_worker = None
+            dlg.close()
+            self._apply_update(info, Path(app_path))
+
+        worker.progress.connect(on_progress)
+        worker.failed.connect(on_failed)
+        worker.done.connect(on_done)
+        dlg.canceled.connect(worker.requestInterruption)
+        # 防被回收：QThread 由属性持有
+        self._update_worker = worker
+        worker.finished.connect(lambda: setattr(self, "_update_worker", None))
+        worker.start()
+
+    def _apply_update(self, info, new_app: Path) -> None:
+        """调度「退出后替换 .app」。"""
+        from compat import updater
+
+        bundle = self._app_bundle()
+        if bundle is None:
+            return
+        if not updater.writable_in_place(bundle):
+            QMessageBox.warning(
+                self, "无法自动替换",
+                f"当前 App 所在位置不可写：\n{bundle}\n\n"
+                f"请手动下载新版本：\n{info.html_url}")
+            return
+        try:
+            script = updater.schedule_replace(bundle, new_app)
+        except Exception as exc:                       # noqa: BLE001
+            QMessageBox.warning(self, "更新失败", str(exc))
+            return
+
+        self.log.append(f"[更新] {info.tag} 已下载完成，退出后自动替换（{script}）")
+        QMessageBox.information(
+            self, "准备重启",
+            "更新已下载完成。\n\n点击确定后应用会退出，"
+            "几秒后自动重启为新版本——不需要手动删除 quarantine 属性。")
+        QApplication.quit()
 
     def _prepare_meminit_sources(self, rtl: list[Path]) -> list[Path]:
         """把参数化 $readmemh 固定成绝对路径（临时副本，原文件不动）。

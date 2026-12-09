@@ -36,6 +36,7 @@ import re
 import shutil
 import subprocess
 import tarfile
+import shlex
 import time
 import tempfile
 import urllib.error
@@ -151,6 +152,11 @@ def _read_cache(current: str) -> CheckResult | None:
         try:
             info = ReleaseInfo(**data["info"])
         except TypeError:
+            return None
+        # 缓存文件是本地明文 JSON，可能被改。下载地址只允许指向本仓库的
+        # GitHub release，否则一个被改过的缓存就能诱导下载任意 URL。
+        expect = f"https://github.com/{REPO}/releases/download/"
+        if not (info.asset_url or "").startswith(expect):
             return None
     return CheckResult(CheckResult.CACHED,
                        info,
@@ -355,15 +361,39 @@ def writable_in_place(app_path: Path) -> bool:
         return False
 
 
+def _checked_members(tf: tarfile.TarFile, dest_dir: Path) -> list:
+    """校验 tar 成员：任何可能写到 dest_dir 之外的成员都拒绝。
+
+    Python 3.9 的 TarFile.extractall 没有 filter 参数（3.12+ 才有），
+    `filter="data"` 在低版本会 TypeError 退回无防护的解包——恶意 tar.gz
+    可以靠 `../`、绝对路径或软链把文件写到目标目录外。所以自己逐条校验。
+    """
+    dest = dest_dir.resolve()
+    checked = []
+    for m in tf.getmembers():
+        if m.name.startswith("/") or ".." in Path(m.name).parts:
+            raise RuntimeError(f"更新包内含越界路径：{m.name!r}")
+        try:
+            (dest / m.name).resolve().relative_to(dest)
+        except ValueError:
+            raise RuntimeError(f"更新包内含越界路径：{m.name!r}")
+        if m.issym() or m.islnk():
+            # 软链/硬链的 linkname 也不能指到解包目录之外
+            link_target = Path(m.name).parent / m.linkname
+            try:
+                (dest / link_target).resolve().relative_to(dest)
+            except ValueError:
+                raise RuntimeError(f"更新包内含越界链接：{m.name!r} -> {m.linkname!r}")
+        checked.append(m)
+    return checked
+
+
 def extract_app(archive: Path, dest_dir: Path) -> Path:
     """解开 tar.gz，返回其中的 .app 路径。"""
     dest_dir.mkdir(parents=True, exist_ok=True)
     with tarfile.open(archive, "r:gz") as tf:
-        # Python 3.12+ 才默认有 filter；低版本显式指定避免警告/不安全解包
-        try:
-            tf.extractall(dest_dir, filter="data")
-        except TypeError:
-            tf.extractall(dest_dir)
+        for m in _checked_members(tf, dest_dir):
+            tf.extract(m, dest_dir)
     for p in dest_dir.rglob("*.app"):
         if p.is_dir():
             return p
@@ -380,8 +410,8 @@ def build_replace_script(current_app: Path, new_app: Path,
     script = work_dir / "apply_update.sh"
 
     def q(p: Path) -> str:
-        # 路径可能含空格/中文，统一用双引号并转义内部双引号
-        return '"' + str(p).replace('"', '\\"') + '"'
+        # shlex.quote 同时处理空格、双引号、$、反引号等所有 shell 元字符
+        return shlex.quote(str(p))
 
     script.write_text(f"""#!/bin/bash
 # 由 fpga-compat 自动生成：等旧进程退出后替换 .app

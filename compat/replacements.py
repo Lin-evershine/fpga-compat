@@ -145,6 +145,13 @@ def load(project_dir: Path) -> list[Replacement]:
     for raw in raw_items:
         if not isinstance(raw, dict):
             continue
+        # 字段必须是字符串：手改过的 manifest 可能塞进数字/列表，
+        # 不加校验会让 _safe_join 在导出时抛 TypeError，整个导出失败。
+        bad = any(not isinstance(raw.get(k), str)
+                  for k in ("xci", "generated"))
+        if bad or (raw.get("original") is not None
+                   and not isinstance(raw.get("original"), str)):
+            continue
         try:
             out.append(Replacement(
                 xci=raw["xci"], generated=raw["generated"],
@@ -258,18 +265,19 @@ def forget(project_dir: Path, xci: Path) -> bool:
 def revert_in(dst_root: Path, project_dir: Path) -> list[str]:
     """在**导出副本** dst_root 上按记录还原；返回给人看的动作列表。
 
-    导出给 Vivado 的唯一标准（2026-12-09 用户明确）：
+    导出给 Vivado 的标准：
 
-    > 无论生成物有没有留在工程里，导出时都**忽略生成物、保留 IP 核**。
+    > 包里不能有**我们生成的**等价模块，但 Vivado 自己生成的文件必须还在。
 
-    所以规则很简单：
+    这两件事要分开处理，因为它们是完全不同的东西：
 
-    - 生成物在副本里 → 删掉（Vivado 会从 `.xci` 重新生成 IP 输出）
-    - **不还原**原文件——`.xci` 在的话 Vivado 自己会产出同名 `.v`，还原一个
-      旧的反而会和 IP 输出冲突
-    - 只有当 IP 核本身**不在**副本里时才还原备份：那时用户的原始文件是这个
-      模块唯一的来源，不还就等于导出包缺代码
-    - manifest 里的路径必须落在副本内，越界跳过
+    - `clk_wiz_25MHZ.v` 原本由 Vivado 从 `.xci` 生成（首行是 Xilinx 版权头）。
+      我们替换 IP 时把它覆盖掉，并备份成 `.v.orig`。导出时**必须把 Vivado
+      原版还回去**——`.xci` 和它的输出 `.v` 是配套的，缺了 Vivado 打不开工程。
+    - 如果原本没有这个文件（我们第一次生成时目标不存在），导出时删掉就好，
+      什么都不用还。
+
+    所以规则是：**删我们生成的，还原本存在的**。
     """
     dst_root = Path(dst_root).resolve()
     src_root = project_root(project_dir)
@@ -291,11 +299,7 @@ def revert_in(dst_root: Path, project_dir: Path) -> list[str]:
                     f"可能被手动改过，不当作生成物删除）")
                 continue
 
-        # IP 核不在导出包里（用户删了 .xci，或它本来就在工程外）：
-        # 用户的原始文件是这个模块唯一的来源，必须还回去
-        xci = _safe_join(dst_root, item.xci)
-        if xci is None or xci.exists():
-            continue
+        # 原本这里有一个文件（Vivado 的 IP 输出）→ 还回去
         actions.extend(_restore_backup(dst_root, src_root, item, target))
 
     return actions
@@ -318,7 +322,7 @@ def _restore_backup(dst_root: Path, src_root: Path,
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src_backup, target)
         return [f"还原原始文件 {item.generated}（取自工程内备份）"]
-    return []
+    return [f"警告：备份 {item.original} 不存在，{item.generated} 未还原"]
 
 def has_manifest(project_dir: Path) -> bool:
     """是否有**可用**的替换记录。

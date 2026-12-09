@@ -4,6 +4,12 @@
     python3 -m compat.cli scan <project_dir>      # 扫描工程，列出可替换的 IP
     python3 -m compat.cli gen <xci> -o <out.v>    # 生成单个 IP 的替代模块
     python3 -m compat.cli coe <in.coe> -o <out.hex>  # .coe → .hex
+
+工程文件清单（GUI 与命令行共用同一份，谁改都同步）:
+    python3 -m compat.cli files <project_dir>            # 列出清单
+    python3 -m compat.cli files add <project_dir> a.v b.xdc ...
+    python3 -m compat.cli files remove <project_dir> a.v
+    python3 -m compat.cli files sync <project_dir>       # 按磁盘初始化/补齐清单
 """
 from __future__ import annotations
 
@@ -125,19 +131,26 @@ def cmd_build(args) -> int:
     if not proj.exists():
         print(f"工程不存在: {proj}", file=sys.stderr)
         return 1
-    rtl = sorted((proj / "rtl").glob("*.v"))
+    # 与 GUI 同源：按工程文件清单取源文件，没有清单就按磁盘扫描初始化一份
+    from compat import project_manifest as pm
+    m, _created = _load_or_init_manifest(proj)
+    if m is None:
+        print("工程里没有可识别的源文件", file=sys.stderr)
+        return 1
+    resolved = pm.resolve(proj, m)
+    rtl = resolved["sources"] + resolved["tb"] * 0  # tb 不参与综合
     if not rtl:
-        print("rtl/ 下没有 .v", file=sys.stderr)
+        print("清单里没有源文件", file=sys.stderr)
         return 1
     top = args.top
     if not top:
         import re
         for f in rtl:
-            m = re.search(r"^\s*module\s+(\w+)", f.read_text(encoding="utf-8", errors="replace"), re.M)
-            if m:
-                top = m.group(1)
+            mm = re.search(r"^\s*module\s+(\w+)", f.read_text(encoding="utf-8", errors="replace"), re.M)
+            if mm:
+                top = mm.group(1)
                 break
-    xdcs = sorted((proj / "constrs").glob("*.xdc"))
+    xdcs = resolved["constrs"]
     xdc = str(xdcs[0]) if xdcs else ""
     dev = _cfg("device")
     fam = _cfg("prjxray_family")
@@ -172,6 +185,70 @@ def cmd_build(args) -> int:
     return 0
 
 
+def _load_or_init_manifest(proj: Path):
+    """读清单；没有就按磁盘扫描初始化并落盘。返回 (manifest, 是否新建)。"""
+    from compat import project_manifest as pm
+    m = pm.load(proj)
+    if m is not None:
+        return m, False
+    m = pm.from_scan(proj)
+    if m.is_empty():
+        return None, False
+    pm.save(proj, m)
+    return m, True
+
+
+def cmd_files(args) -> int:
+    """查看 / 维护工程文件清单。"""
+    from compat import project_manifest as pm
+    proj = Path(args.project_dir).resolve()
+    if not proj.is_dir():
+        print(f"工程目录不存在: {proj}", file=sys.stderr)
+        return 1
+    action = args.files_action
+    if action == "add":
+        m, created = _load_or_init_manifest(proj)
+        if m is None:
+            m = pm.Manifest()
+        n = pm.add_paths(m, [Path(x).as_posix() for x in args.paths])
+        pm.save(proj, m)
+        print(f"{'已建立清单并' if created else ''}新增 {n} 个文件")
+        return 0
+    if action == "remove":
+        m = pm.load(proj)
+        if m is None:
+            print("清单不存在", file=sys.stderr)
+            return 1
+        n = pm.drop_paths(m, [Path(x).as_posix() for x in args.paths])
+        pm.save(proj, m)
+        print(f"移除 {n} 个文件")
+        return 0
+    if action == "sync":
+        m, created = _load_or_init_manifest(proj)
+        if m is None:
+            print("工程里没有可识别的源文件", file=sys.stderr)
+            return 1
+        d = pm.diff(proj, m)
+        added = pm.add_paths(m, d.orphans)
+        dropped = pm.drop_paths(m, d.missing)
+        pm.save(proj, m)
+        print(f"{'已建立清单，' if created else ''}补入 {added} 个，移除 {dropped} 个")
+        return 0
+    # 默认：列出
+    m = pm.load(proj)
+    if m is None:
+        print("清单不存在（用 `files sync <dir>` 初始化）")
+        return 1
+    for key in ("sources", "tb", "constrs", "ips"):
+        items = getattr(m, key)
+        if items:
+            print(f"[{key}]")
+            for s in items:
+                mark = "" if (proj / s).is_file() else "   ← 磁盘上不存在"
+                print(f"  {s}{mark}")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="compat", description="Vivado 工程兼容层")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -199,6 +276,13 @@ def main(argv=None) -> int:
     p_flash.add_argument("bit")
     p_flash.add_argument("--bulk-erase", action="store_true", help="先擦除")
     p_flash.set_defaults(func=cmd_flash)
+
+    p_files = sub.add_parser("files", help="查看/维护工程文件清单")
+    p_files.add_argument("files_action", nargs="?", default="list",
+                         choices=["list", "add", "remove", "sync"])
+    p_files.add_argument("project_dir")
+    p_files.add_argument("paths", nargs="*", help="add/remove 的文件路径（相对工程根）")
+    p_files.set_defaults(func=cmd_files)
 
     p_build = sub.add_parser("build", help="完整构建")
     p_build.add_argument("project")

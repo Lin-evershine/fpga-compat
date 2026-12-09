@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -68,6 +69,7 @@ from PySide6.QtWidgets import (
 
 ROOT = Path(__file__).resolve().parent.parent
 
+from compat import replacements as replacements_mod
 from gui.editor import CodeEditor
 from gui.i18n import t, set_lang, current_lang, LANG_NAMES, log_pair
 
@@ -478,7 +480,15 @@ class MainWindow(QMainWindow):
         from compat.project import load as _load_cfg
         self.project_config = _load_cfg(self.project_root)
         if self.project_config.top:
-            self.top_module = self.project_config.top
+            # 配置里的顶层可能已失效（改名、删文件、或误存成 IP 生成物）。
+            # 直接采用会让综合以错误的模块为顶层，报一屏莫名其妙的端口错误。
+            mods = self._project_modules()
+            if not mods or self.project_config.top in mods:
+                self.top_module = self.project_config.top
+            else:
+                self.log.append(
+                    f"[工程] 配置里的顶层 {self.project_config.top} 在源文件中不存在"
+                    f"（现有模块：{', '.join(mods[:6])}…），已忽略")
         self.bar_impl_extra = None
         self.log.append(f"[工程] 打开 {f}")
         self.log.append(f"[工程] 目录={self.project_root} 顶层={self.top_module} part={info.get('part')}")
@@ -493,6 +503,7 @@ class MainWindow(QMainWindow):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         Path(path).write_text("", encoding="utf-8")
         self._open_file(Path(path))
+        self._manifest_add(Path(path))
         self._refresh_tree()
         self.log.append(f"[文件] 新建 {path}")
 
@@ -872,7 +883,7 @@ class MainWindow(QMainWindow):
             # .xpr 里的 .v + .xci 旁边生成的 .v（未加入 xpr 的）
             files = []
             seen = set()
-            for f in info.get("sources", []):
+            for f in list(info.get("sources", [])) + list(info.get("generated", [])):
                 if f.exists() and f.suffix in (".v", ".sv") and f.resolve() not in seen:
                     seen.add(f.resolve())
                     files.append(f)
@@ -984,14 +995,30 @@ class MainWindow(QMainWindow):
         """
         from compat import replacements as _R
         out = out or xci.with_suffix(".v")
-        # 顺序不能反：先登记（会把被覆盖的原文件备份成 .orig），再写。
-        # 反过来会先覆盖用户手写的同名文件，登记时看到的已经是生成物，
-        # 原版就永久丢失了。此时 code 已经生成成功，写失败的概率极低。
+        # 顺序：先登记（备份被覆盖的原文件成 .orig），再原子地写。
+        #
+        # 写用临时文件 + os.replace：中途失败不会把用户原有文件截成半截，
+        # 也不会在 manifest/.orig 里留下指向空文件的记录。
         try:
             _R.record(self.project_root, xci, out)
         except Exception as exc:            # 登记失败不影响生成结果
             self.log.append(f"[IP] 替换登记失败（不影响本次生成）：{exc}")
-        out.write_text(code, encoding="utf-8")
+        tmp_out = out.with_name(out.name + ".tmp")
+        try:
+            tmp_out.write_text(code, encoding="utf-8")
+            os.replace(tmp_out, out)
+        except OSError as exc:
+            tmp_out.unlink(missing_ok=True)
+            # 写失败：清掉刚写的记录和备份，保持工程回到替换前的状态
+            try:
+                _R.forget(self.project_root, xci)
+                backup = out.with_name(out.name + ".orig")
+                if backup.exists():
+                    backup.unlink()
+            except Exception:
+                pass
+            self.log.append(f"[IP] 写入失败，已回滚本次替换：{exc}")
+            raise
         return out
 
     def _gen_ip_verilog(self, xci: Path, quiet: bool = False):
@@ -1019,8 +1046,10 @@ class MainWindow(QMainWindow):
             out = xci.with_suffix(".v")
             self._write_generated_v(xci, code, out)
             info = getattr(self, "_xpr_info", None)
-            if info is not None and out not in info.get("sources", []):
-                info["sources"].append(out)
+            if info is not None:
+                gens = info.setdefault("generated", [])
+                if out not in gens:
+                    gens.append(out)
             outs = ", ".join(f"{o['name']}={o['fout_mhz']:.0f}MHz" for o in p["outputs"])
             self.log.append(f"[IP] clk_wiz {xci.stem}: {p['fin_mhz']:.0f}MHz -> {outs}")
             self._refresh_tree()
@@ -1044,8 +1073,10 @@ class MainWindow(QMainWindow):
             out = xci.with_suffix(".v")
             self._write_generated_v(xci, code, out)
             info = getattr(self, "_xpr_info", None)
-            if info is not None and out not in info.get("sources", []):
-                info["sources"].append(out)
+            if info is not None:
+                gens = info.setdefault("generated", [])
+                if out not in gens:
+                    gens.append(out)
             self.log.append(f"[IP] fifo {xci.stem}: {fp['width']}x{fp['depth']} -> {out.name}")
             self._refresh_tree()
             if not quiet:
@@ -1088,8 +1119,10 @@ class MainWindow(QMainWindow):
         self._write_generated_v(xci, code, out)
         # 加入内存里的源文件列表（开源工具链能用），但不写 xpr
         info = getattr(self, "_xpr_info", None)
-        if info is not None and out not in info.get("sources", []):
-            info["sources"].append(out)
+        if info is not None:
+            gens = info.setdefault("generated", [])
+            if out not in gens:
+                gens.append(out)
         self.log.append(f"[IP] 已生成 {out}")
         self._refresh_tree()
         self._refresh_outline_project()
@@ -1159,7 +1192,6 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "提示", "没有模块")
             return
         # 找模块所在文件
-        import re
         target = None
         for f in self._project_sources():
             txt = f.read_text(encoding="utf-8", errors="replace")
@@ -1204,6 +1236,7 @@ class MainWindow(QMainWindow):
                 if r != QMessageBox.Yes:
                     continue
             shutil.copy2(src, dst)
+            self._manifest_add(dst)
             self.log.append(f"[工程] 加入 {dst.name}")
         self._refresh_tree()
         self._refresh_outline_project()
@@ -1228,11 +1261,12 @@ class MainWindow(QMainWindow):
             removed_from_xpr = remove_file_from_xpr(xprs[0], src)
 
         if removed_from_xpr:
-            # 同步内存列表
+            # 同步内存列表与工程清单
             info = getattr(self, "_xpr_info", None)
             if info:
                 for k in ("sources", "constrs", "sims", "ips"):
                     info[k] = [f for f in info.get(k, []) if f.resolve() != src.resolve()]
+            self._manifest_drop(src)
             self.log.append(f"[工程] 从 .xpr 移除 {src.name}（文件保留）")
             self._refresh_tree()
             self._refresh_outline_project()
@@ -1246,9 +1280,199 @@ class MainWindow(QMainWindow):
         trash = self.project_root / ".trash"
         trash.mkdir(exist_ok=True)
         shutil.move(str(src), str(trash / src.name))
+        self._manifest_drop(src)
         self.log.append(f"[工程] 移到 .trash/ {src.name}")
         self._refresh_tree()
         self._refresh_outline_project()
+
+    @staticmethod
+    def _export_excluded(root: Path, path: Path) -> bool:
+        """导出排除规则的模块级版本（白名单路径用）。
+
+        与 `on_export_xpr` 里的闭包版保持同一份规则：工具自有文件、
+        构建产物、IP 的 synth/sim 子目录都不给用户。
+        """
+        import fnmatch as _fm
+        _IG = {
+            "*.bit", "*.fasm", "*.frames", "*.json", "*.rpt", "*.vvp", "*.vcd",
+            ".sim", "__pycache__", ".git", "*.xpr.bak",
+            "*.bak_*", "*.bak", ".fpga-compat", "*.orig*",
+            "*.tmp", ".DS_Store",
+            "*.gen", "*.cache", "*.hw", "*.ip_user_files", "*.runs", "*.sim",
+            "*.log", "*.jou", "*.str",
+        }
+        if any(_fm.fnmatch(path.name, pat) for pat in _IG):
+            return True
+        try:
+            rel = path.resolve().relative_to(root.resolve()).as_posix()
+        except (ValueError, OSError):
+            return False
+        return bool(re.match(r".*ip/[^/]+/(synth|sim)$", rel)
+                    or "/synth/" in rel or "/sim/" in rel)
+
+    def _manifest_add(self, *paths: Path) -> None:
+        """把新建/加入的文件登记进工程清单。工程没打开或没清单时静默跳过。"""
+        if not self.project_root:
+            return
+        from compat import project_manifest as pm
+        m = self._project_manifest()
+        if m is None:
+            return
+        root = self.project_root.resolve()
+        rels = []
+        for f in paths:
+            try:
+                rels.append(f.resolve().relative_to(root).as_posix())
+            except (ValueError, OSError):
+                continue
+        n = pm.add_paths(m, rels)
+        if n:
+            try:
+                pm.save(self.project_root, m)
+            except OSError as e:
+                self.log.append(f"[工程] 清单保存失败：{e}")
+
+    def _manifest_drop(self, *paths: Path) -> None:
+        """从工程清单移除文件（文件本身保留在磁盘上）。"""
+        if not self.project_root:
+            return
+        from compat import project_manifest as pm
+        m = pm.load(self.project_root)
+        if m is None:
+            return
+        root = self.project_root.resolve()
+        rels = []
+        for f in paths:
+            try:
+                rels.append(f.resolve().relative_to(root).as_posix())
+            except (ValueError, OSError):
+                continue
+        n = pm.drop_paths(m, rels)
+        if n:
+            try:
+                pm.save(self.project_root, m)
+            except OSError as e:
+                self.log.append(f"[工程] 清单保存失败：{e}")
+
+    def _project_manifest(self):
+        """工程文件清单：有就读，没有就按 `.xpr`（或磁盘）初始化并落盘。
+
+        清单是「工程包含哪些文件」的**显式声明**，比按目录扫描可靠：
+        扫描会带上不该带的（试验性 .v），也会漏掉非标准目录里的。
+        """
+        from compat import project_manifest as pm
+        if not self.project_root:
+            return None
+        m = pm.load(self.project_root)
+        if m is not None:
+            return m
+        info = getattr(self, "_xpr_info", None)
+        m = (pm.from_xpr_info(self.project_root, info) if info
+             else pm.from_scan(self.project_root))
+        if m.is_empty():
+            return None
+        try:
+            pm.save(self.project_root, m)
+            self.log.append(
+                f"[工程] 已建立文件清单（{len(m.all_files())} 个文件）："
+                f"{pm.MANIFEST_DIR}/{pm.MANIFEST_NAME}")
+        except OSError as e:
+            self.log.append(f"[工程] 清单保存失败：{e}")
+        return m
+
+    def _reconcile_manifest(self, m):
+        """导出前把清单和磁盘对一遍，差异交给用户决定。返回更新后的清单。"""
+        from compat import project_manifest as pm
+        d = pm.diff(self.project_root, m)
+        if not d.has_diff():
+            return m
+
+        changed = False
+        if d.orphans:
+            # 同名 .xci 只保留清单里已有的那个：lab12 有 ip/ 和
+            # lab12.srcs/ip/ 两份 clk_wiz，两个都登记进 .xpr 会让 Vivado
+            # 看到重复 IP（审计 F3）。
+            existing_ip_names = {Path(x).name for x in m.ips}
+            orphans = [x for x in d.orphans
+                       if not (x.endswith(".xci")
+                               and Path(x).name in existing_ip_names)]
+            dup = len(d.orphans) - len(orphans)
+            if dup:
+                self.log.append(
+                    f"[工程] 跳过 {dup} 个与清单重复的同名 IP")
+            if orphans:
+                names = "\n".join(f"· {x}" for x in orphans[:12])
+                more = (f"\n… 共 {len(orphans)} 个"
+                        if len(orphans) > 12 else "")
+                # 默认 No：加文件是不可逆地改工程，宁可不加也不要误加
+                ok = QMessageBox.question(
+                    self, "发现未登记的文件",
+                    f"磁盘上有这些文件，但不在工程清单里：\n\n{names}{more}\n\n"
+                    f"加入工程吗？\n（不加入就不会导出它们）",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                if ok == QMessageBox.Yes:
+                    n = pm.add_paths(m, orphans)
+                    self.log.append(f"[工程] 清单新增 {n} 个文件")
+                    changed = True
+        if d.missing:
+            names = "\n".join(f"· {x}" for x in d.missing[:12])
+            more = (f"\n… 共 {len(d.missing)} 个"
+                    if len(d.missing) > 12 else "")
+            ok = QMessageBox.question(
+                self, "清单里有文件已不存在",
+                f"这些文件在清单里，但磁盘上找不到：\n\n{names}{more}\n\n"
+                f"从工程里移除吗？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if ok == QMessageBox.Yes:
+                n = pm.drop_paths(m, d.missing)
+                self.log.append(f"[工程] 清单移除 {n} 个文件")
+                changed = True
+        if changed:
+            try:
+                pm.save(self.project_root, m)
+            except OSError as e:
+                # 不能只写日志：用户会以为选择已保存，下次导出又问一遍
+                QMessageBox.warning(
+                    self, "清单保存失败",
+                    f"工程文件清单没能写入：\n{e}\n\n"
+                    f"本次导出会按你的选择进行，但下次导出会再次询问。"
+                    f"请检查工程目录是否可写。")
+                self.log.append(f"[工程] 清单保存失败：{e}")
+        return m
+
+    def _export_whitelist(self):
+        """导出的**白名单**来自工程清单：`(whitelist, resolved)`。
+
+        判据是显式清单（`.fpga-compat/project.json`）——它登记了什么，
+        包里就有什么。不再按目录名或文件名猜。
+
+        每个 IP 目录整体保留：Vivado 从 `.xci` 生成一整套输出
+        （同名的 .v、_clk_wiz.v、.dcp、.xdc、.xml、.vh …），缺一个就打不开。
+        """
+        from compat import project_manifest as pm
+        m = self._project_manifest()
+        if m is None:
+            return None, None
+        m = self._reconcile_manifest(m)
+        resolved = pm.resolve(self.project_root, m)
+        keep: set[Path] = set()
+        for key in ("sources", "tb", "constrs", "ips"):
+            for f in resolved[key]:
+                try:
+                    keep.add(f.resolve())
+                except OSError:
+                    pass
+        for xci in resolved["ips"]:
+            ipdir = xci.parent
+            if ipdir.is_dir():
+                for f in ipdir.rglob("*"):
+                    if not f.is_file() or self._export_excluded(self.project_root, f):
+                        continue
+                    try:
+                        keep.add(f.resolve())
+                    except OSError:
+                        pass
+        return keep, resolved
 
     def on_export_xpr(self):
         """导出工程包（zip）：含 .xpr、所有工程文件，排除 IP 生成的 .v。"""
@@ -1279,15 +1503,68 @@ class MainWindow(QMainWindow):
             # 1. 临时目录：复制工程（排除生成物）
             tmp = Path(tempfile.mkdtemp())
             dst = tmp / self.project_root.name
-            ignore = shutil.ignore_patterns(
+            # 兜底黑名单：只在没有清单时使用。
+            # 这里只列**格式上**明确的构建产物与工具自有文件，不猜目录名。
+            _IG = {
                 "*.bit", "*.fasm", "*.frames", "*.json", "*.rpt", "*.vvp", "*.vcd",
                 ".sim", "__pycache__", ".git", "*.xpr.bak",
                 "*.bak_*", "*.bak",          # fpga-compat 自己生成的备份
-                ".fpga-compat", "*.orig*",   # 替换记录与原文件备份（含 .orig.N），不给用户
+                ".fpga-compat", "*.orig*",   # 替换记录与原文件备份（含 .orig.N）
+                "*.tmp", ".DS_Store",        # 原子写中间文件 / Finder 元数据
                 "*.gen", "*.cache", "*.hw", "*.ip_user_files", "*.runs", "*.sim",
-                "*.srcs/sources_1/ip/*/synth", "*.srcs/sources_1/ip/*/sim",
-            )
-            shutil.copytree(self.project_root, dst, ignore=ignore)
+                "*.log", "*.jou", "*.str",
+            }
+
+            def _excluded(path: Path) -> bool:
+                """某个文件是否该排除出导出包。
+
+                白名单路径和黑名单路径**共用**这一个函数——审计 F4 发现
+                IP 目录用 rglob 全收时绕过了黑名单，.orig/.tmp/synth/ 全漏进去。
+                """
+                import fnmatch as _fm
+                if any(_fm.fnmatch(path.name, pat) for pat in _IG):
+                    return True
+                try:
+                    rel = path.resolve().relative_to(
+                        self.project_root.resolve()).as_posix()
+                except (ValueError, OSError):
+                    return False
+                return bool(re.match(r".*ip/[^/]+/(synth|sim)$", rel)
+                            or "/synth/" in rel or "/sim/" in rel)
+
+            def _export_ignore(d, names):
+                """按 basename 忽略；IP 的 synth/sim 子目录按相对路径忽略。
+
+                早先把 `*.srcs/sources_1/ip/*/synth` 直接写进 ignore_patterns，
+                但 fnmatch 匹配的是 basename，带 `/` 的模式永远不生效（死规则）。
+                """
+                ignored = set()
+                for n in names:
+                    if _excluded(Path(d) / n):
+                        ignored.add(n)
+                return ignored
+
+            whitelist, resolved = self._export_whitelist()
+            if whitelist is not None:
+                # 只复制 .xpr 登记过的文件 + IP 目录配套文件
+                copied = 0
+                for f in self.project_root.rglob("*"):
+                    if not f.is_file():
+                        continue
+                    try:
+                        if f.resolve() not in whitelist:
+                            continue
+                        rel = f.relative_to(self.project_root)
+                    except (OSError, ValueError):
+                        continue
+                    target = dst / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(f, target)
+                    copied += 1
+                self.log.append(f"[导出] 按 .xpr 登记清单复制 {copied} 个文件")
+            else:
+                shutil.copytree(self.project_root, dst, ignore=_export_ignore)
+                self.log.append("[导出] 没有 .xpr 信息，按黑名单复制整个工程")
 
             # 2. 处理外部文件（不在工程目录里的）
             external = []   # [(原路径, 压缩包内相对路径)]
@@ -1307,37 +1584,67 @@ class MainWindow(QMainWindow):
             # 3. 处理 IP 生成的 .v
             from compat import replacements as _R
             removed = 0
+            warnings = []
             if _R.has_manifest(self.project_root):
                 # 有记录：按记录精确还原（删除生成物、恢复被覆盖的原文件）
                 for action in _R.revert_in(dst, self.project_root):
                     self.log.append(f"[导出] {action}")
                     if "移除生成模块" in action:
                         removed += 1
+                    elif "警告" in action:
+                        warnings.append(action)
             else:
                 # 旧工程（v1.4 之前替换的）：按文件名约定推断
                 self.log.append("[导出] 该工程没有替换记录，按 *.xci → *.v 约定推断")
                 for v in ip_verilogs:
-                    rel = v.relative_to(self.project_root)
+                    try:
+                        # 两边都 resolve：macOS 的 /var 是 /private/var 的软链
+                        rel = v.resolve().relative_to(self.project_root.resolve())
+                    except ValueError:
+                        continue
                     target = dst / rel
-                    if target.exists():
+                    if not target.exists():
+                        continue
+                    if _R.is_generated(target):
                         target.unlink()
                         removed += 1
+                    else:
+                        # 没有替换记录且文件没有我们的首行标记——它是 Vivado
+                        # 自己生成的 IP 输出（或用户手写的模块），删掉会导致
+                        # Vivado 打不开工程。保留。
+                        self.log.append(
+                            f"[导出] 保留 {rel}（没有自动生成标记，"
+                            f"不当作生成物删除）")
 
             # 4. 重新生成 .xpr（排除生成的 .v）
+            #    先把副本里 copytree 带来的旧 .xpr 删掉——write_xpr 会把
+            #    已存在的 .xpr 备份成 .xpr.bak，这个备份会随包泄漏给用户。
+            for _old_xpr in dst.glob("*.xpr"):
+                _old_xpr.unlink()
+
             #    IP 显式传入：工程里的 .xci 可能不在 Vivado 标准目录下
             #    （如工程根的 ip/），只靠扫描会漏登记，Vivado 打开后找不到模块
-            ip_list = []
-            if info:
+            # .xpr 也按同一份清单生成：清单里登记了什么，Vivado 就看到什么，
+            # 与包内文件严格一致（不再是「.xpr 扫一遍、白名单扫一遍」两个来源）。
+            dst_files = {}
+            if resolved is not None:
                 root_abs = self.project_root.resolve()
-                for xci_path in info.get("ips", []):
-                    try:
-                        rel_ip = xci_path.resolve().relative_to(root_abs)
-                    except ValueError:
-                        continue        # 工程外的 IP，副本里没有对应文件
-                    candidate = dst / rel_ip
-                    if candidate.exists():
-                        ip_list.append(candidate)
-            write_xpr(dst, top, exclude_verilogs=None, ips=ip_list or None)
+                for key in ("sources", "tb", "constrs", "ips"):
+                    items = []
+                    for f in resolved[key]:
+                        try:
+                            rel_f = f.resolve().relative_to(root_abs)
+                        except ValueError:
+                            continue        # 工程外文件走 external/ 逻辑
+                        cand = dst / rel_f
+                        if cand.exists():
+                            # 必须 resolve：macOS 上 /var 是指向 /private/var
+                            # 的软链，generate_xpr 内部会 resolve project_dir，
+                            # 混合未解析路径会让 relative_to 抛 ValueError。
+                            items.append(cand.resolve())
+                    dst_files[key] = items
+            write_xpr(dst, top, exclude_verilogs=None,
+                      files=dst_files if dst_files else None)
 
             # 5. 把外部文件加入 .xpr（指向压缩包内的 external/）
             if external:
@@ -1369,10 +1676,16 @@ class MainWindow(QMainWindow):
 
             shutil.rmtree(tmp, ignore_errors=True)
             self.log.append(f"[导出] {out}（移除 {removed} 个 IP 生成的 .v，外部文件 {len(external)} 个）")
-            QMessageBox.information(self, "导出完成",
-                f"已生成：{out}\n\n"
-                f"包含：.xpr、rtl/srcs、约束、tb、.xci\n"
-                f"排除：{removed} 个 IP 生成的 .v、构建产物（.bit/.fasm 等）")
+            if warnings:
+                detail = "\n".join(f"· {w}" for w in warnings)
+                QMessageBox.warning(self, "导出完成（有警告）",
+                    f"已生成：{out}\n\n但以下文件没能完整还原：\n{detail}\n\n"
+                    f"建议在 Vivado 里打开后检查这些模块。")
+            else:
+                QMessageBox.information(self, "导出完成",
+                    f"已生成：{out}\n\n"
+                    f"包含：.xpr、rtl/srcs、约束、tb、.xci\n"
+                    f"排除：{removed} 个 IP 生成的 .v、构建产物（.bit/.fasm 等）")
         except Exception as e:
             QMessageBox.warning(self, "导出失败", str(e))
 
@@ -1925,15 +2238,14 @@ ls -lh {top}.bit
     def on_set_top(self):
         """让用户从工程里所有模块中选顶层。"""
         from PySide6.QtWidgets import QInputDialog
-        import re
         if not self.project_root:
             QMessageBox.information(self, "提示", t("msg_open_project_first"))
             return
-        mods = []
-        for f in self._project_sources():
-            txt = f.read_text(encoding="utf-8", errors="replace")
-            for m in re.finditer(r"^\s*module\s+(\w+)", txt, re.M):
-                mods.append(m.group(1))
+        # 只列用户源文件里的模块。早先这里扫的是 _project_sources()，
+        # 它包含 IP 的生成物——替换过 clk_wiz 之后，对话框里就会多出一个
+        # clk_wiz_25MHZ 可选项，手一滑选它就是「拿 IP 当顶层」，综合后
+        # 报 unconstrained IO (pad reset)。顶层永远应该是用户的设计模块。
+        mods = self._project_modules()
         if not mods:
             QMessageBox.information(self, "提示", t("msg_no_project_modules"))
             return
@@ -1955,20 +2267,56 @@ ls -lh {top}.bit
                 write_xpr(self.project_root, self.top_module)
                 self.log.append(f"[工程] 已更新 {xprs[0].name}")
 
+    def _project_modules(self) -> list[str]:
+        """用户源文件里定义的模块名（不含 IP 生成物）。
+
+        用来校验「顶层候选」是否真的存在——只信配置里的字符串是不够的。
+
+        读**工程清单**而不是打开工程时的缓存：用户刚新建了含顶层模块的
+        文件、还没重新打开工程，缓存里没有它，顶层就会被静默换掉（审计 F2/S4）。
+        清单与导出用同一份，保证「能选作顶层的模块」=「会进 .xpr 的文件」。
+        """
+        from compat import project_manifest as pm
+        files: list[Path] = []
+        if self.project_root:
+            m = self._project_manifest()
+            if m is not None:
+                files = pm.resolve(self.project_root, m)["sources"]
+        if not files:
+            info = getattr(self, "_xpr_info", None)
+            files = (info.get("sources") or []) if info else []
+        if not files:
+            files = [f for f in self._project_sources()
+                     if not replacements_mod.is_generated(f)]
+        mods: list[str] = []
+        for f in files:
+            if not f.exists() or f.suffix not in (".v", ".sv"):
+                continue
+            try:
+                txt = f.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            mods.extend(re.findall(r"^\s*module\s+(\w+)", txt, re.M))
+        return mods
+
     def _guess_top(self) -> str | None:
-        """优先：用户指定 > .xpr 记录的顶层 > 第一个模块。"""
-        import re
-        if self.top_module:
-            return self.top_module
+        """优先：用户指定 > .xpr 记录的顶层 > 第一个用户模块。
+
+        **每个候选都必须真的存在于源文件里**，否则换下一个。
+
+        2026-12-09 的 bug：`.fpga-compat.json` 里存了 `clk_wiz_25MHZ`
+        （一个 IP 生成物），`on_open` 不加校验地采用它，综合就以这个
+        IP 模块为顶层——它的 clk_in1/reset/clk_out1/locked 全变成顶层
+        pad，nextpnr 报 `unconstrained IO not supported (pad reset)`，
+        同时 `create_clock [get_ports CLK100MHZ]` 也匹配不到任何端口。
+        """
+        mods = self._project_modules()
         info = getattr(self, "_xpr_info", None)
-        if info and info.get("top"):
-            return info["top"]
-        for f in self._project_sources():
-            txt = f.read_text(encoding="utf-8", errors="replace")
-            m = re.search(r"^\s*module\s+(\w+)", txt, re.M)
-            if m:
-                return m.group(1)
-        return None
+        for cand in (self.top_module, (info or {}).get("top")):
+            if cand and cand in mods:
+                return cand
+        # 配置和 .xpr 都给不出有效顶层：退到第一个用户模块
+        return mods[0] if mods else None
 
     def on_build(self):
         if not self.project_root:

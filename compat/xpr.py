@@ -19,9 +19,19 @@ def _esc(s: str) -> str:
              .replace(">", "&gt;").replace('"', "&quot;"))
 
 
-def generate_xpr(project_dir: Path, top: str, part: str = "xc7a100tcsg324-1",
-                  exclude_verilogs: set | None = None,
-                  ips: list[Path] | None = None) -> str:
+def collect_project_files(project_dir: Path,
+                          exclude_verilogs: set | None = None,
+                          ips: list[Path] | None = None) -> dict:
+    """扫描磁盘，返回属于这个 Vivado 工程的文件清单。
+
+    这是**唯一**的扫描来源：`generate_xpr` 用它写 `.xpr`，导出白名单也用它
+    决定包内文件。两者共用一份规则，才不会出现「.xpr 登记的和打包的不一致」。
+
+    关键是它**只看磁盘现状**，不读 GUI 里打开工程时缓存的旧解析结果——
+    用户加了/删了文件之后导出，必须反映当前状态。
+
+    返回 {"rtl", "sv", "tb", "constrs", "ips"}，元素都是 Path。
+    """
     project_dir = project_dir.resolve()
     name = project_dir.name
 
@@ -36,25 +46,118 @@ def generate_xpr(project_dir: Path, top: str, part: str = "xc7a100tcsg324-1",
         srcs_dir / "sources_1" / "new",
         srcs_dir / "sources_1",
     ]
+    # 递归扫描：Vivado 的 Add Sources 默认把文件复制到
+    # <name>.srcs/sources_1/imports/ 这类子目录，用户也会用 rtl/sub/ 分组。
+    # 早先用 glob("*.v") 不递归，这些文件永远扫不到，既不进 .xpr
+    # 也不会被提示加入（审计 F5）。ip/synth/sim/.gen 是工具产物目录，
+    # 不是用户源文件，要跳过。
+    _SKIP_PARTS = {"ip", "synth", "sim", ".gen", ".ip_user_files", ".runs", "__pycache__"}
+
+    def _walk(d: Path, suffix: str) -> list[Path]:
+        out = []
+        if not d.exists():
+            return out
+        for f in sorted(d.rglob(f"*{suffix}")):
+            if f.resolve() in exclude or f.resolve() in seen:
+                continue
+            rel_parts = set(f.relative_to(d).parts[:-1])
+            if rel_parts & _SKIP_PARTS:
+                continue
+            seen.add(f.resolve())
+            out.append(f)
+        return out
+
     rtl_files = []
     seen = set()
     for d in rtl_dirs:
-        if not d.exists():
-            continue
-        for f in sorted(d.glob("*.v")):
-            if f.resolve() in exclude or f.resolve() in seen:
-                continue
-            seen.add(f.resolve())
-            rtl_files.append(f)
-    sv_files = sorted((project_dir / "rtl").glob("*.sv")) if (project_dir / "rtl").exists() else []
+        rtl_files.extend(_walk(d, ".v"))
+    sv_files = ([f for f in sorted((project_dir / "rtl").rglob("*.sv"))
+                 if not (set(f.relative_to(project_dir / "rtl").parts[:-1]) & _SKIP_PARTS)]
+                if (project_dir / "rtl").exists() else [])
+    # 约束：多个约束目录并存时全部收集，不再先到先得（审计 F1 子场景）
     xdc_files = []
+    seen_xdc = set()
     for d in (project_dir / "constrs", project_dir / "constraints",
               project_dir / "constr", srcs_dir / "constrs_1" / "new", srcs_dir / "constrs_1"):
         if d.exists():
-            xdc_files = sorted(d.glob("*.xdc"))
-            if xdc_files:
-                break
-    tb_files = sorted((project_dir / "tb").glob("*.v")) if (project_dir / "tb").exists() else []
+            for f in sorted(d.rglob("*.xdc")):
+                if f.resolve() not in seen_xdc:
+                    seen_xdc.add(f.resolve())
+                    xdc_files.append(f)
+    tb_files = ([f for f in sorted((project_dir / "tb").rglob("*.v"))
+                 if not (set(f.relative_to(project_dir / "tb").parts[:-1]) & _SKIP_PARTS)]
+                if (project_dir / "tb").exists() else [])
+
+    # IP（.xci）
+    #
+    # Vivado 标准布局是 <proj>.srcs/sources_1/ip/，但工程也常把 IP 放在
+    # 根目录的 ip/ 下（lab12 就是这种）。只认标准位置会让 .xpr 漏登记 IP，
+    # Vivado 打开后报「找不到模块」。
+    if ips:
+        # 只接受位于 project_dir 之内的路径——.xpr 里用 $PPRDIR 相对路径登记。
+        # 用 `if ips`（真值）而非 `is not None`：空列表时回退到目录扫描，
+        # 否则 .xpr 里既没有 .xci 也没有生成 .v。
+        inside: list[Path] = []
+        for ip in ips:
+            if ip.suffix != ".xci":
+                continue
+            try:
+                r = ip.resolve()
+            except OSError:
+                continue
+            if not r.exists():
+                continue
+            try:
+                r.relative_to(project_dir)
+            except ValueError:
+                continue
+            inside.append(ip)
+        ip_files = sorted({p.resolve() for p in inside})
+    else:
+        ip_files = []
+        seen_ip: set[Path] = set()
+        for d in (srcs_dir / "sources_1" / "ip",
+                  srcs_dir / "ip",
+                  project_dir / "ip",
+                  project_dir / "rtl" / "ip",
+                  project_dir / "srcs" / "ip"):
+            if not d.exists():
+                continue
+            for f in sorted(d.rglob("*.xci")):
+                r = f.resolve()
+                if r not in seen_ip:
+                    seen_ip.add(r)
+                    ip_files.append(f)
+
+    return {"rtl": rtl_files, "sv": sv_files, "tb": tb_files,
+            "constrs": xdc_files, "ips": ip_files}
+
+
+def generate_xpr(project_dir: Path, top: str, part: str = "xc7a100tcsg324-1",
+                  exclude_verilogs: set | None = None,
+                  ips: list[Path] | None = None,
+                  files: dict | None = None) -> str:
+    """生成 `.xpr`。
+
+    `files` 给了就直接用（来自工程清单 `.fpga-compat/project.json`），
+    没给才回退到按目录扫描。清单是显式声明，扫描是猜——能声明就别猜。
+    """
+    project_dir = project_dir.resolve()
+    name = project_dir.name
+
+    if files is not None:
+        rtl_files = list(files.get("sources") or [])
+        sv_files = []
+        xdc_files = list(files.get("constrs") or [])
+        tb_files = list(files.get("tb") or [])
+        ip_files = list(files.get("ips") or [])
+    else:
+        scanned = collect_project_files(project_dir, exclude_verilogs, ips)
+        rtl_files = scanned["rtl"]
+        sv_files = scanned["sv"]
+        xdc_files = scanned["constrs"]
+        tb_files = scanned["tb"]
+        ip_files = scanned["ips"]
 
     def rel(p: Path) -> str:
         # 用 $PPRDIR（工程目录），不是 $PSRCDIR（它会解析到 <工程>.srcs/）
@@ -93,45 +196,6 @@ def generate_xpr(project_dir: Path, top: str, part: str = "xc7a100tcsg324-1",
     )
     tb_entries = "".join(tb_entry(p) for p in tb_files)
 
-    # IP（.xci）
-    #
-    # Vivado 标准布局是 <proj>.srcs/sources_1/ip/，但工程也常把 IP 放在
-    # 根目录的 ip/ 下（lab12 就是这种：ip/clk_wiz_25MHZ/clk_wiz_25MHZ.xci）。
-    # 只认标准位置会让导出的 .xpr 漏登记 IP，Vivado 打开后报「找不到模块」。
-    if ips:
-        # 只接受位于 project_dir 之内的路径——.xpr 里用 $PPRDIR 相对路径
-        # 登记，工程外的 IP 无法这样引用（调用方应先复制进来）
-        #
-        # 注意用 `if ips`（真值）而非 `if ips is not None`：调用方可能传空
-        # 列表（工程没有 .xpr、拿不到 IP 列表），此时必须回退到目录扫描，
-        # 否则 .xpr 里既没有 .xci 也没有生成 .v，Vivado 报找不到模块。
-        inside: list[Path] = []
-        for ip in ips:
-            if ip.suffix != ".xci":
-                continue
-            r = ip.resolve()
-            if not r.exists():
-                continue
-            try:
-                r.relative_to(project_dir)
-            except ValueError:
-                continue
-            inside.append(ip)
-        ip_files = sorted({p.resolve() for p in inside})
-    else:
-        ip_files = []
-        seen_ip: set[Path] = set()
-        for d in (srcs_dir / "sources_1" / "ip",
-                  project_dir / "ip",
-                  project_dir / "rtl" / "ip",
-                  project_dir / "srcs" / "ip"):
-            if not d.exists():
-                continue
-            for f in sorted(d.rglob("*.xci")):
-                r = f.resolve()
-                if r not in seen_ip:
-                    seen_ip.add(r)
-                    ip_files.append(f)
     ip_entries = "".join(src_entry(p) for p in ip_files)
 
     proj_id = uuid.uuid4().hex
@@ -211,9 +275,10 @@ def generate_xpr(project_dir: Path, top: str, part: str = "xc7a100tcsg324-1",
 
 def write_xpr(project_dir: Path, top: str, part: str = "xc7a100tcsg324-1",
               exclude_verilogs: set | None = None,
-              ips: list[Path] | None = None) -> Path:
+              ips: list[Path] | None = None,
+              files: dict | None = None) -> Path:
     project_dir = project_dir.resolve()
-    content = generate_xpr(project_dir, top, part, exclude_verilogs, ips)
+    content = generate_xpr(project_dir, top, part, exclude_verilogs, ips, files)
     out = project_dir / f"{project_dir.name}.xpr"
     # 覆盖前备份原文件
     if out.exists():

@@ -173,12 +173,16 @@ class TestRecord(unittest.TestCase):
 
 
 class TestRevert(unittest.TestCase):
-    """导出还原的规则（2026-12-09 用户明确）：
+    """导出还原的规则（2026-12-09 修正）：
 
-    > 无论生成物有没有留在工程里，导出时都忽略生成物、保留 IP 核。
+    > 删掉**我们生成的**等价模块，但 **Vivado 自己生成的文件必须还回去**。
 
-    所以 `.xci` 在 → 只删生成物，**不**还原原文件（Vivado 会从 .xci 重新
-    生成同名 .v，还原本多余且会冲突）；`.xci` 不在 → 才还原备份。
+    这两件事完全不同：`clk_wiz_25MHZ.v` 原本是 Vivado 从 `.xci` 生成的输出
+    （首行是 Xilinx 版权头），替换时被我们覆盖并备份成 `.v.orig`。导出时若
+    只删不还，包里就缺了这个文件——`.xci` 和它的输出 `.v` 是配套的，Vivado
+    打不开。
+
+    早期版本按「导出只要 IP 核」实现成「不还原」，是错的。
     """
 
     def _prepared(self, tmp: Path, keep_xci: bool = True):
@@ -195,28 +199,28 @@ class TestRevert(unittest.TestCase):
             (dst / "ip/foo/foo.xci").unlink()
         return proj, xci, v, dst
 
-    def test_removes_generated_and_keeps_ip(self):
-        """正常导出：删掉生成物，.xci 留着，不还原。"""
+    def test_removes_generated_and_restores_vivado_output(self):
+        """正常导出：删掉生成物，还原 Vivado 原本的输出，.xci 留着。"""
         with tempfile.TemporaryDirectory() as d:
             proj, xci, v, dst = self._prepared(Path(d))
             actions = R.revert_in(dst, proj)
-            self.assertFalse((dst / "ip/foo/foo.v").exists(),
-                             "生成物必须从导出包移除")
-            self.assertTrue((dst / "ip/foo/foo.xci").exists(),
-                            "IP 核必须保留")
-            self.assertTrue(any("移除生成模块" in a for a in actions))
-            self.assertFalse(any("还原" in a for a in actions),
-                             "IP 核在时不该还原旧文件")
-
-    def test_restore_only_when_ip_missing(self):
-        """.xci 不在时，用户的原始文件必须还回去（否则导出包没代码）。"""
-        with tempfile.TemporaryDirectory() as d:
-            proj, xci, v, dst = self._prepared(Path(d), keep_xci=False)
-            actions = R.revert_in(dst, proj)
             target = dst / "ip/foo/foo.v"
-            self.assertTrue(target.exists(), "IP 不在时必须还原用户原文件")
+            self.assertTrue(target.exists(), "Vivado 的原版必须还原")
             self.assertEqual(target.read_text(), HANDWRITTEN)
+            self.assertTrue((dst / "ip/foo/foo.xci").exists(), "IP 核必须保留")
+            self.assertTrue(any("移除生成模块" in a for a in actions))
             self.assertTrue(any("还原" in a for a in actions))
+
+    def test_restore_happens_whether_ip_exists_or_not(self):
+        """备份存在就还原——.xci 在不在都一样。"""
+        for keep in (True, False):
+            with tempfile.TemporaryDirectory() as d:
+                proj, xci, v, dst = self._prepared(Path(d), keep_xci=keep)
+                actions = R.revert_in(dst, proj)
+                target = dst / "ip/foo/foo.v"
+                self.assertTrue(target.exists(), f".xci 存在={keep} 时必须还原")
+                self.assertEqual(target.read_text(), HANDWRITTEN)
+                self.assertTrue(any("还原" in a for a in actions))
 
     def test_no_original_just_removes(self):
         """原本不存在的文件：删掉生成物即可，不产生还原动作。"""
@@ -249,12 +253,15 @@ class TestRevert(unittest.TestCase):
             self.assertTrue(any("保留" in a for a in actions))
 
     def test_idempotent(self):
-        """重复调用：第二次已经没有生成物可删，安静结束。"""
+        """重复调用：第二次看到的是已还原的原版，不再动它。"""
         with tempfile.TemporaryDirectory() as d:
             proj, xci, v, dst = self._prepared(Path(d))
             R.revert_in(dst, proj)
-            self.assertEqual(R.revert_in(dst, proj), [],
-                             "第二次应无事可做")
+            second = R.revert_in(dst, proj)
+            self.assertEqual((dst / "ip/foo/foo.v").read_text(), HANDWRITTEN,
+                             "重复调用不能破坏已还原的内容")
+            self.assertFalse(any("移除生成模块" in a for a in second),
+                             "第二次没有生成物可删")
 
     def test_missing_entry_in_copy_does_not_crash(self):
         with tempfile.TemporaryDirectory() as d:
@@ -268,13 +275,28 @@ class TestRevert(unittest.TestCase):
 class TestExportIgnore(unittest.TestCase):
     """导出时 .fpga-compat/ 与 *.orig 不能进用户包。"""
 
-    def test_gui_ignore_patterns(self):
+    def test_gui_export_selection_rules(self):
+        """导出选择规则：白名单为主（.xpr 登记 + IP 目录），黑名单只兜底。
+
+        断言源码只能证明「规则存在」，真正的行为断言在
+        tests/test_export_e2e.py（真实调用 on_export_xpr）。
+        """
         src = (Path(__file__).resolve().parent.parent
                / "gui" / "main.py").read_text(encoding="utf-8")
-        start = src.index("ignore = shutil.ignore_patterns(")
-        block = src[start:start + 900]
-        self.assertIn(".fpga-compat", block)
-        self.assertIn("*.orig", block)
+        self.assertIn("def _export_whitelist", src)
+        self.assertIn("def _export_ignore", src)
+
+        start = src.index("_IG = {")
+        block = src[start:start + 3200]
+        # 兜底黑名单：工具自有文件与构建产物
+        for pat in (".fpga-compat", "*.orig*", "*.log", "*.jou", "*.str",
+                    "*.xpr.bak"):
+            self.assertIn(f'"{pat}"', block, f"兜底 ignore 缺 {pat}")
+        # 不靠目录名猜：tools/sw 这类工程特定目录名不该硬编码进规则
+        self.assertNotIn('"tools"', block,
+                         "不该按 lab12 的目录名硬编码排除规则")
+        # 死规则修复：IP 的 synth/sim 子目录按相对路径忽略
+        self.assertIn("ip/[^/]+/(synth|sim)$", block)
 
 
 class TestAuditRegressions(unittest.TestCase):
@@ -284,11 +306,10 @@ class TestAuditRegressions(unittest.TestCase):
     """
 
     # ---- A1：导出时 ignore 掉 *.orig，revert 必须回原工程取备份 ----
-    def test_ip_kept_and_generated_removed_even_without_local_backup(self):
-        """副本里没有 .orig（被 ignore）时，只要 .xci 在就不需要它。
+    def test_restore_pulls_backup_from_source_project(self):
+        """副本里没有 .orig（被 ignore 排除）时，从原工程取来还原。
 
-        回归：早期 revert 只在“要还原”时才去取备份，而还原本身在 .xci 存在
-        时是多余的——会制造出与 IP 输出同名的旧 .v。
+        Vivado 的 IP 输出必须回到包里，不能因为我们导出时排除了备份就丢失。
         """
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d)
@@ -304,9 +325,9 @@ class TestAuditRegressions(unittest.TestCase):
             (dst / "ip/foo/foo.v").write_text(GENERATED)
 
             actions = R.revert_in(dst, proj)
-            self.assertFalse((dst / "ip/foo/foo.v").exists(), "生成物应删除")
+            self.assertTrue((dst / "ip/foo/foo.v").exists(), "原版必须还原")
+            self.assertEqual((dst / "ip/foo/foo.v").read_text(), HANDWRITTEN)
             self.assertTrue((dst / "ip/foo/foo.xci").exists(), "IP 必须保留")
-            self.assertFalse(any("还原" in a for a in actions))
 
     # ---- A2：生成物被改过时要保留，且不能用旧备份覆盖 ----
     def test_modified_target_kept_and_not_overwritten_by_backup(self):
@@ -474,7 +495,11 @@ class TestMoveOutOfProject(unittest.TestCase):
     所以移出后导出包应该只有 .xci，没有 .v——Vivado 自己会重新生成。
     """
 
-    def test_moved_out_package_has_ip_only(self):
+    def test_moved_out_still_restores_vivado_output(self):
+        """生成物被移出工程后导出：Vivado 原版必须补回来。
+
+        用户把生成物挪走是常见操作，但包里不能因此缺文件。
+        """
         with tempfile.TemporaryDirectory() as d:
             import shutil
             tmp = Path(d)
@@ -493,8 +518,9 @@ class TestMoveOutOfProject(unittest.TestCase):
             actions = R.revert_in(dst, proj)
 
             self.assertTrue((dst / "ip/foo/foo.xci").exists(), "IP 核必须在")
-            self.assertFalse((dst / "ip/foo/foo.v").exists(), "不该有 .v")
-            self.assertEqual(actions, [], "生成物已不在，无事可做")
+            target = dst / "ip/foo/foo.v"
+            self.assertTrue(target.exists(), "Vivado 原版必须补回来")
+            self.assertEqual(target.read_text(), HANDWRITTEN)
 
     def test_regenerate_after_move_out(self):
         """移出后重新替换：manifest 仍只有一条，备份关联不丢。"""
@@ -560,6 +586,107 @@ class TestMoveOutOfProject(unittest.TestCase):
             target = dst / "ip/foo/foo.v"
             self.assertTrue(target.exists(), "没有 IP 时必须还原用户原文件")
             self.assertEqual(target.read_text(), HANDWRITTEN)
+
+
+class TestAllSupportedIps(unittest.TestCase):
+    """三种支持的 IP 都走同一条导出路径（2026-12-09 用户提问补的）。
+
+    clk_wiz / blk_mem_gen / fifo_generator 的 Vivado 输出结构一样：
+    一个与 IP 同名的包装 `.v`（首行 Xilinx 版权头）+ 一个不同名的实现 `.v`。
+    我们只覆盖包装那个，所以「删生成物、还原原版」对三者都适用。
+
+    这个类把三种都跑一遍，防止以后只修一种。
+    """
+
+    VIVADO_OUTPUT = ("// file: {name}.v\n"
+                     "// (c) Copyright 2008 - 2013 Xilinx, Inc. All rights reserved.\n"
+                     "module {name} (...);\nendmodule\n")
+
+    def _generated_code(self, kind: str) -> str:
+        from compat import ip_templates as T
+        from compat.bram import BramParams, generate as bram_gen
+        if kind == "clk_wiz":
+            return T.gen_clk_wiz("ip0", 100.0, 25.0)
+        if kind == "fifo_generator":
+            return T.gen_fifo("ip0", width=8, depth=16,
+                              fwft=False, async_clk=False)
+        if kind == "blk_mem_gen":
+            p = BramParams(
+                instance="ip0", mem_type="single_port",
+                read_width_a=32, write_width_a=32,
+                read_width_b=32, write_width_b=32,
+                read_depth_a=1024, write_depth_a=1024,
+                read_depth_b=1024, write_depth_b=1024,
+                read_latency_a=1, read_latency_b=1,
+                addra_width=10, addrb_width=10,
+                has_ena=True, has_enb=False, has_rsta=False, has_rstb=False,
+                common_clk=True, init_file=None, init_file_name=None,
+                load_init=False, byte_size=8, algorithm="", prim_type="", raw={})
+            return bram_gen(p, None)
+        raise ValueError(kind)
+
+    def test_generated_code_is_recognized(self):
+        """三种生成器产出的首行都能被 is_generated 认出。"""
+        for kind in ("clk_wiz", "fifo_generator", "blk_mem_gen"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as d:
+                code = self._generated_code(kind)
+                f = Path(d) / f"{kind}.v"
+                f.write_text(code)
+                self.assertTrue(R.is_generated(f),
+                                f"{kind} 的生成物没被识别：{code.splitlines()[0]}")
+
+    def test_export_restores_vivado_output_for_all_kinds(self):
+        """三种 IP：导出后拿回 Vivado 原版，同时保留 .xci。"""
+        for kind in ("clk_wiz", "fifo_generator", "blk_mem_gen"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as d:
+                import shutil
+                tmp = Path(d)
+                proj = tmp / "p"
+                ipdir = proj / "ip" / kind
+                ipdir.mkdir(parents=True)
+                xci = ipdir / f"{kind}.xci"
+                xci.write_text("<x/>")
+                v = ipdir / f"{kind}.v"
+                vivado = self.VIVADO_OUTPUT.format(name=kind)
+                v.write_text(vivado)                 # Vivado 原本的输出
+                R.record(proj, xci, v)               # 替换前备份
+                v.write_text(self._generated_code(kind))   # 我们覆盖
+
+                dst = tmp / "export" / "p"
+                shutil.copytree(proj, dst, ignore=shutil.ignore_patterns(
+                    ".fpga-compat", "*.orig*"))
+                actions = R.revert_in(dst, proj)
+
+                target = dst / "ip" / kind / f"{kind}.v"
+                self.assertTrue(target.exists(), f"{kind} 的 Vivado 输出没还原")
+                self.assertIn("Xilinx", target.read_text(),
+                              f"{kind} 还原出来的不是 Vivado 原版")
+                self.assertTrue((dst / "ip" / kind / f"{kind}.xci").exists(),
+                                f"{kind} 的 .xci 丢了")
+                self.assertTrue(any("移除生成模块" in a for a in actions))
+
+    def test_first_generation_leaves_nothing(self):
+        """原本没有 .v（第一次生成）→ 导出时删掉生成物，不凭空造文件。"""
+        for kind in ("clk_wiz", "fifo_generator", "blk_mem_gen"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as d:
+                import shutil
+                tmp = Path(d)
+                proj = tmp / "p"
+                ipdir = proj / "ip" / kind
+                ipdir.mkdir(parents=True)
+                xci = ipdir / f"{kind}.xci"
+                xci.write_text("<x/>")
+                v = ipdir / f"{kind}.v"
+                R.record(proj, xci, v)               # 原本不存在
+                v.write_text(self._generated_code(kind))
+
+                dst = tmp / "export" / "p"
+                shutil.copytree(proj, dst, ignore=shutil.ignore_patterns(
+                    ".fpga-compat", "*.orig*"))
+                R.revert_in(dst, proj)
+                self.assertFalse((dst / "ip" / kind / f"{kind}.v").exists(),
+                                 f"{kind} 的生成物应删除")
+                self.assertTrue((dst / "ip" / kind / f"{kind}.xci").exists())
 
 
 if __name__ == "__main__":

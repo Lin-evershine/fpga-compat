@@ -163,7 +163,8 @@ class TestCache(unittest.TestCase):
         payload = {
             "tag_name": "v1.3", "name": "x", "body": "", "html_url": "",
             "assets": [{"name": "FPGA_Compat_macOS_v1.3.tar.gz", "size": 10,
-                        "browser_download_url": "https://e/a.tar.gz"}],
+                        "browser_download_url":
+                        f"https://github.com/{updater.REPO}/releases/download/v1.3/a.tar.gz"}],
         }
         calls = {"n": 0}
 
@@ -235,7 +236,7 @@ class TestReplaceScript(unittest.TestCase):
                 Path("/Applications/My App.app"), work / "n.app",
                 pid=1, work_dir=work)
             body = script.read_text()
-        self.assertIn('TARGET="/Applications/My App.app"', body)
+        self.assertIn("TARGET='/Applications/My App.app'", body)
 
     def test_script_is_executable(self):
         with tempfile.TemporaryDirectory() as d:

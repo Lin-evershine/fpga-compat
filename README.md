@@ -78,6 +78,28 @@ rather than deleted.
 Projects that predate the record fall back to the old `*.xci` → `*.v` guess
 and say so in the log.
 
+### Project file manifest
+
+Exports don't guess which files belong to the project — there's an explicit list:
+
+    <project>/.fpga-compat/project.json
+
+It records `sources`, `tb`, `constrs` and `ips` as project-relative paths, and
+it is the single source of truth for both the exported `.xpr` and the zip
+contents. Everything not in that list stays out of the package.
+
+The list is maintained by every write path, so it does not go stale:
+
+| Action | Updated by |
+|---|---|
+| GUI: new / add / remove file | `gui/main.py` |
+| CLI: `python3 -m compat.cli files add/remove/sync <dir>` | `compat/cli.py` |
+| IP replacement | `_gen_ip_verilog` |
+
+If you drop a file into `rtl/` outside the tool, export compares the manifest
+against what it can scan and asks once (default answer: **no**) before adding
+anything.
+
 ### Auto-update
 
 The app checks the GitHub release feed ~2.5 s after launch. When a newer

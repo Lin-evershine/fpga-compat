@@ -20,7 +20,8 @@ def _esc(s: str) -> str:
 
 
 def generate_xpr(project_dir: Path, top: str, part: str = "xc7a100tcsg324-1",
-                  exclude_verilogs: set | None = None) -> str:
+                  exclude_verilogs: set | None = None,
+                  ips: list[Path] | None = None) -> str:
     project_dir = project_dir.resolve()
     name = project_dir.name
 
@@ -59,15 +60,28 @@ def generate_xpr(project_dir: Path, top: str, part: str = "xc7a100tcsg324-1",
         # 用 $PPRDIR（工程目录），不是 $PSRCDIR（它会解析到 <工程>.srcs/）
         return "$PPRDIR/" + str(p.relative_to(project_dir)).replace("\\", "/")
 
-    def file_entry(p: Path, used_in: str) -> str:
+    def src_entry(p: Path) -> str:
+        """源文件 / IP：与 Vivado 自己生成的 .xpr 一致，三个 UsedIn。
+
+        缺 implementation 会让 Vivado 在实现阶段看不到该文件。
+        """
         return (f'      <File Path="{_esc(rel(p))}">\n'
                 f'        <FileInfo>\n'
-                f'          <Attr Name="UsedIn" Val="{used_in}"/>\n'
+                f'          <Attr Name="UsedIn" Val="synthesis"/>\n'
+                f'          <Attr Name="UsedIn" Val="implementation"/>\n'
                 f'          <Attr Name="UsedIn" Val="simulation"/>\n'
                 f'        </FileInfo>\n'
                 f'      </File>\n')
 
-    src_entries = "".join(file_entry(p, "synthesis") for p in rtl_files + sv_files)
+    def tb_entry(p: Path) -> str:
+        """测试平台：只用于仿真。"""
+        return (f'      <File Path="{_esc(rel(p))}">\n'
+                f'        <FileInfo>\n'
+                f'          <Attr Name="UsedIn" Val="simulation"/>\n'
+                f'        </FileInfo>\n'
+                f'      </File>\n')
+
+    src_entries = "".join(src_entry(p) for p in rtl_files + sv_files)
     constr_entries = "".join(
         f'      <File Path="{_esc(rel(p))}">\n'
         f'        <FileInfo>\n'
@@ -77,14 +91,48 @@ def generate_xpr(project_dir: Path, top: str, part: str = "xc7a100tcsg324-1",
         f'      </File>\n'
         for p in xdc_files
     )
-    tb_entries = "".join(file_entry(p, "simulation") for p in tb_files)
+    tb_entries = "".join(tb_entry(p) for p in tb_files)
 
     # IP（.xci）
-    ip_files = []
-    ip_dir = srcs_dir / "sources_1" / "ip"
-    if ip_dir.exists():
-        ip_files = sorted(ip_dir.rglob("*.xci"))
-    ip_entries = "".join(file_entry(p, "synthesis") for p in ip_files)
+    #
+    # Vivado 标准布局是 <proj>.srcs/sources_1/ip/，但工程也常把 IP 放在
+    # 根目录的 ip/ 下（lab12 就是这种：ip/clk_wiz_25MHZ/clk_wiz_25MHZ.xci）。
+    # 只认标准位置会让导出的 .xpr 漏登记 IP，Vivado 打开后报「找不到模块」。
+    if ips:
+        # 只接受位于 project_dir 之内的路径——.xpr 里用 $PPRDIR 相对路径
+        # 登记，工程外的 IP 无法这样引用（调用方应先复制进来）
+        #
+        # 注意用 `if ips`（真值）而非 `if ips is not None`：调用方可能传空
+        # 列表（工程没有 .xpr、拿不到 IP 列表），此时必须回退到目录扫描，
+        # 否则 .xpr 里既没有 .xci 也没有生成 .v，Vivado 报找不到模块。
+        inside: list[Path] = []
+        for ip in ips:
+            if ip.suffix != ".xci":
+                continue
+            r = ip.resolve()
+            if not r.exists():
+                continue
+            try:
+                r.relative_to(project_dir)
+            except ValueError:
+                continue
+            inside.append(ip)
+        ip_files = sorted({p.resolve() for p in inside})
+    else:
+        ip_files = []
+        seen_ip: set[Path] = set()
+        for d in (srcs_dir / "sources_1" / "ip",
+                  project_dir / "ip",
+                  project_dir / "rtl" / "ip",
+                  project_dir / "srcs" / "ip"):
+            if not d.exists():
+                continue
+            for f in sorted(d.rglob("*.xci")):
+                r = f.resolve()
+                if r not in seen_ip:
+                    seen_ip.add(r)
+                    ip_files.append(f)
+    ip_entries = "".join(src_entry(p) for p in ip_files)
 
     proj_id = uuid.uuid4().hex
     xpr_path = "$PPRDIR/" + f"{name}.xpr"
@@ -162,9 +210,10 @@ def generate_xpr(project_dir: Path, top: str, part: str = "xc7a100tcsg324-1",
 
 
 def write_xpr(project_dir: Path, top: str, part: str = "xc7a100tcsg324-1",
-              exclude_verilogs: set | None = None) -> Path:
+              exclude_verilogs: set | None = None,
+              ips: list[Path] | None = None) -> Path:
     project_dir = project_dir.resolve()
-    content = generate_xpr(project_dir, top, part, exclude_verilogs)
+    content = generate_xpr(project_dir, top, part, exclude_verilogs, ips)
     out = project_dir / f"{project_dir.name}.xpr"
     # 覆盖前备份原文件
     if out.exists():

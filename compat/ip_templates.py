@@ -47,7 +47,8 @@ def _gen_fifo_sync(name, width, depth, aw, ptr_bits, fwft) -> str:
     regs = "" if fwft else "    reg [%d:0] dout_q;\n" % (width - 1)
     rdata_logic = rdata_logic.replace("AWM1", str(aw - 1)).replace("WIDTH", str(width))
 
-    return f'''// FIFO（同步，深度 {depth}，位宽 {width}
+    return f'''// 由 fpga-compat 自动生成，替代 Vivado fifo_generator IP：{name}
+// FIFO（同步，深度 {depth}，位宽 {width}）
 // 端口名和 Vivado fifo_generator 一致（din/dout/srst）
 module {name} (
     input  wire           clk,
@@ -81,7 +82,8 @@ endmodule
 
 
 def _gen_fifo_async(name, width, depth, aw, ptr_bits) -> str:
-    return f'''// FIFO（异步，深度 {depth}，位宽 {width}，读写不同时钟）
+    return f'''// 由 fpga-compat 自动生成，替代 Vivado fifo_generator IP：{name}
+// FIFO（异步，深度 {depth}，位宽 {width}，读写不同时钟）
 module {name} (
     // 写侧
     input  wire           wr_clk,

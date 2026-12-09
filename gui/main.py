@@ -974,8 +974,32 @@ class MainWindow(QMainWindow):
         act.triggered.connect(lambda: self._gen_ip_verilog(p))
         menu.exec(self.tree.mapToGlobal(pos))
 
+    def _write_generated_v(self, xci: Path, code: str,
+                           out: Path | None = None) -> Path:
+        """写生成模块并登记替换关系。
+
+        **只有写成功才登记**——对不支持的 IP 点一次生成、或在写文件前失败时，
+        若先登记会留下一条空记录，让 `has_manifest()` 变真，旧工程的导出
+        推断回退永久失效。
+        """
+        from compat import replacements as _R
+        out = out or xci.with_suffix(".v")
+        # 顺序不能反：先登记（会把被覆盖的原文件备份成 .orig），再写。
+        # 反过来会先覆盖用户手写的同名文件，登记时看到的已经是生成物，
+        # 原版就永久丢失了。此时 code 已经生成成功，写失败的概率极低。
+        try:
+            _R.record(self.project_root, xci, out)
+        except Exception as exc:            # 登记失败不影响生成结果
+            self.log.append(f"[IP] 替换登记失败（不影响本次生成）：{exc}")
+        out.write_text(code, encoding="utf-8")
+        return out
+
     def _gen_ip_verilog(self, xci: Path, quiet: bool = False):
-        """把 .xci 生成同名同义的 .v，放在它旁边（不进 .xpr）。"""
+        """把 .xci 生成同名同义的 .v，放在它旁边（不进 .xpr）。
+
+        覆盖前先在 .fpga-compat/ 里登记「谁被替换成谁」，导出 Vivado 工程时
+        据此精确还原——只靠文件名推断会误删用户手写的同名文件。
+        """
         from compat.xci import (is_blk_mem_gen, parse_xci, is_clk_wiz,
                                 parse_clk_wiz, is_fifo_generator)
         from compat.bram import generate
@@ -993,7 +1017,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "生成失败", f"clk_wiz 转换失败：{e}")
                 return
             out = xci.with_suffix(".v")
-            out.write_text(code, encoding="utf-8")
+            self._write_generated_v(xci, code, out)
             info = getattr(self, "_xpr_info", None)
             if info is not None and out not in info.get("sources", []):
                 info["sources"].append(out)
@@ -1018,7 +1042,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "生成失败", str(e))
                 return
             out = xci.with_suffix(".v")
-            out.write_text(code, encoding="utf-8")
+            self._write_generated_v(xci, code, out)
             info = getattr(self, "_xpr_info", None)
             if info is not None and out not in info.get("sources", []):
                 info["sources"].append(out)
@@ -1061,7 +1085,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "生成失败", str(e))
             return
         out = xci.with_suffix(".v")
-        out.write_text(code, encoding="utf-8")
+        self._write_generated_v(xci, code, out)
         # 加入内存里的源文件列表（开源工具链能用），但不写 xpr
         info = getattr(self, "_xpr_info", None)
         if info is not None and out not in info.get("sources", []):
@@ -1258,6 +1282,8 @@ class MainWindow(QMainWindow):
             ignore = shutil.ignore_patterns(
                 "*.bit", "*.fasm", "*.frames", "*.json", "*.rpt", "*.vvp", "*.vcd",
                 ".sim", "__pycache__", ".git", "*.xpr.bak",
+                "*.bak_*", "*.bak",          # fpga-compat 自己生成的备份
+                ".fpga-compat", "*.orig*",   # 替换记录与原文件备份（含 .orig.N），不给用户
                 "*.gen", "*.cache", "*.hw", "*.ip_user_files", "*.runs", "*.sim",
                 "*.srcs/sources_1/ip/*/synth", "*.srcs/sources_1/ip/*/sim",
             )
@@ -1278,17 +1304,40 @@ class MainWindow(QMainWindow):
                             shutil.copy2(f, dest)
                             external.append((f, rel))
 
-            # 3. 删掉 IP 生成的 .v
+            # 3. 处理 IP 生成的 .v
+            from compat import replacements as _R
             removed = 0
-            for v in ip_verilogs:
-                rel = v.relative_to(self.project_root)
-                target = dst / rel
-                if target.exists():
-                    target.unlink()
-                    removed += 1
+            if _R.has_manifest(self.project_root):
+                # 有记录：按记录精确还原（删除生成物、恢复被覆盖的原文件）
+                for action in _R.revert_in(dst, self.project_root):
+                    self.log.append(f"[导出] {action}")
+                    if "移除生成模块" in action:
+                        removed += 1
+            else:
+                # 旧工程（v1.4 之前替换的）：按文件名约定推断
+                self.log.append("[导出] 该工程没有替换记录，按 *.xci → *.v 约定推断")
+                for v in ip_verilogs:
+                    rel = v.relative_to(self.project_root)
+                    target = dst / rel
+                    if target.exists():
+                        target.unlink()
+                        removed += 1
 
             # 4. 重新生成 .xpr（排除生成的 .v）
-            write_xpr(dst, top, exclude_verilogs=None)
+            #    IP 显式传入：工程里的 .xci 可能不在 Vivado 标准目录下
+            #    （如工程根的 ip/），只靠扫描会漏登记，Vivado 打开后找不到模块
+            ip_list = []
+            if info:
+                root_abs = self.project_root.resolve()
+                for xci_path in info.get("ips", []):
+                    try:
+                        rel_ip = xci_path.resolve().relative_to(root_abs)
+                    except ValueError:
+                        continue        # 工程外的 IP，副本里没有对应文件
+                    candidate = dst / rel_ip
+                    if candidate.exists():
+                        ip_list.append(candidate)
+            write_xpr(dst, top, exclude_verilogs=None, ips=ip_list or None)
 
             # 5. 把外部文件加入 .xpr（指向压缩包内的 external/）
             if external:

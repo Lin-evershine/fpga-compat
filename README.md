@@ -57,6 +57,27 @@ or let the tool do it automatically before synthesis/bitstream):
 **Auto-replacement**: before synthesis or bitstream generation, the tool checks for
 un-replaced `.xci` files and offers "stop" or "replace all".
 
+### Exporting to Vivado
+
+**Export** (Project → Export `.xpr`) produces a zip for Vivado. The rule is
+simple and deliberate:
+
+> The exported project contains the **IP cores** (`.xci`) and **no generated
+> modules** — regardless of whether a generated `.v` is still in the project.
+
+That is because Vivado regenerates IP output from `.xci`. Shipping our
+equivalent `.v` alongside it would collide with Vivado's own output.
+
+How it works: every IP replacement is recorded in
+`<project>/.fpga-compat/replacements.json` (which `.xci` was replaced, by which
+`.v`, and where the original file was backed up). Export replays that record:
+generated modules are dropped, IP cores are kept. A generated file whose
+first-line marker is gone (i.e. the user edited it) is **kept and reported**
+rather than deleted.
+
+Projects that predate the record fall back to the old `*.xci` → `*.v` guess
+and say so in the log.
+
 ### Auto-update
 
 The app checks the GitHub release feed ~2.5 s after launch. When a newer

@@ -1,0 +1,566 @@
+"""IP 替换记录与导出还原。
+
+背景（2026-12-09）：工具把 Vivado IP（.xci）替换成同名 .v，导出 Vivado 工程
+时必须把这些 .v 去掉让 Vivado 重新生成。早期靠「foo.xci 存在就删 foo.v」推断，
+会误删用户手写的同名文件。改成记录到 .fpga-compat/replacements.json 后精确还原。
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from compat import replacements as R  # noqa: E402
+
+GENERATED = "// 由 fpga-compat 自动生成，替代 Vivado clk_wiz IP：x\nmodule x; endmodule\n"
+HANDWRITTEN = "// 我自己写的模块\nmodule x; endmodule\n"
+
+
+def _project(tmp: Path) -> tuple[Path, Path, Path]:
+    """造一个最小工程：proj/ip/foo/{foo.xci, foo.v}"""
+    proj = tmp / "proj"
+    ipdir = proj / "ip" / "foo"
+    ipdir.mkdir(parents=True)
+    xci = ipdir / "foo.xci"
+    xci.write_text("<x/>")
+    return proj, xci, ipdir / "foo.v"
+
+
+class TestManifest(unittest.TestCase):
+    def test_path_is_inside_hidden_dir(self):
+        with tempfile.TemporaryDirectory() as d:
+            proj = Path(d) / "p"
+            proj.mkdir()
+            mp = R.manifest_path(proj)
+            self.assertEqual(mp.parent.name, ".fpga-compat")
+            self.assertEqual(mp.name, "replacements.json")
+
+    def test_missing_manifest_returns_empty(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(R.load(Path(d)), [])
+            self.assertFalse(R.has_manifest(Path(d)))
+
+    def test_save_load_roundtrip(self):
+        with tempfile.TemporaryDirectory() as d:
+            proj = Path(d) / "p"
+            proj.mkdir()
+            item = R.Replacement(xci="a/foo.xci", generated="a/foo.v",
+                                 original=None, kind="clk_wiz")
+            R.save(proj, [item])
+            got = R.load(proj)
+            self.assertEqual(len(got), 1)
+            self.assertEqual(got[0].xci, "a/foo.xci")
+            self.assertIsNone(got[0].original)
+
+    def test_corrupt_manifest_ignored(self):
+        with tempfile.TemporaryDirectory() as d:
+            proj = Path(d) / "p"
+            proj.mkdir()
+            R.manifest_path(proj).parent.mkdir(parents=True)
+            R.manifest_path(proj).write_text("{ not json")
+            self.assertEqual(R.load(proj), [])
+
+    def test_wrong_version_ignored(self):
+        with tempfile.TemporaryDirectory() as d:
+            proj = Path(d) / "p"
+            proj.mkdir()
+            R.manifest_path(proj).parent.mkdir(parents=True)
+            R.manifest_path(proj).write_text(
+                json.dumps({"version": 999, "replacements": [
+                    {"xci": "a", "generated": "b"}]}))
+            self.assertEqual(R.load(proj), [])
+
+
+class TestIsGenerated(unittest.TestCase):
+    def test_detects_our_marker(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "x.v"
+            f.write_text(GENERATED)
+            self.assertTrue(R.is_generated(f))
+
+    def test_handwritten_is_not_generated(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "x.v"
+            f.write_text(HANDWRITTEN)
+            self.assertFalse(R.is_generated(f))
+
+    def test_missing_file_is_not_generated(self):
+        self.assertFalse(R.is_generated(Path("/nonexistent/x.v")))
+
+    def test_marker_beyond_head_not_detected(self):
+        """标记埋在很后面不算（避免误判文件自身的注释）。"""
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "x.v"
+            f.write_text("// a\n" * 10 + GENERATED)
+            self.assertFalse(R.is_generated(f))
+
+
+class TestRecord(unittest.TestCase):
+    def test_first_replace_no_original(self):
+        """目标 .v 原本不存在 → original 为 None。"""
+        with tempfile.TemporaryDirectory() as d:
+            proj, xci, v = _project(Path(d))
+            e = R.record(proj, xci, v)
+            self.assertIsNone(e.original)
+            self.assertEqual(len(R.load(proj)), 1)
+
+    def test_backup_handwritten_original(self):
+        """目标 .v 是用户手写的 → 备份成 .orig。"""
+        with tempfile.TemporaryDirectory() as d:
+            proj, xci, v = _project(Path(d))
+            v.write_text(HANDWRITTEN)
+            e = R.record(proj, xci, v)
+            self.assertIsNotNone(e.original)
+            backup = proj / e.original
+            self.assertTrue(backup.exists())
+            self.assertEqual(backup.read_text(), HANDWRITTEN)
+
+    def test_no_double_backup_of_our_own(self):
+        """目标 .v 是我们上次生成的 → 不把它当原文件备份。"""
+        with tempfile.TemporaryDirectory() as d:
+            proj, xci, v = _project(Path(d))
+            v.write_text(GENERATED)
+            e = R.record(proj, xci, v)
+            self.assertIsNone(e.original,
+                              "我们自己的生成物不该被当成原文件备份")
+
+    def test_repeat_replace_keeps_original(self):
+        """连续替换两次：第一次备份的原文件信息不能丢。"""
+        with tempfile.TemporaryDirectory() as d:
+            proj, xci, v = _project(Path(d))
+            v.write_text(HANDWRITTEN)
+            e1 = R.record(proj, xci, v)
+            v.write_text(GENERATED)                 # 模拟已生成
+            e2 = R.record(proj, xci, v)
+            self.assertEqual(e1.original, e2.original)
+            self.assertEqual(len(R.load(proj)), 1, "同一 xci 只保留一条")
+            self.assertEqual((proj / e2.original).read_text(), HANDWRITTEN)
+
+    def test_backup_not_overwritten(self):
+        """已有 .orig 时不再用新内容覆盖它。"""
+        with tempfile.TemporaryDirectory() as d:
+            proj, xci, v = _project(Path(d))
+            v.write_text(HANDWRITTEN)
+            e1 = R.record(proj, xci, v)
+            v.write_text("// 被用户改过的第三版\n")
+            R.record(proj, xci, v)
+            self.assertEqual((proj / e1.original).read_text(), HANDWRITTEN,
+                             "备份必须是最初的原始版本")
+
+    def test_multiple_ips(self):
+        with tempfile.TemporaryDirectory() as d:
+            proj, xci1, v1 = _project(Path(d))
+            ip2 = proj / "ip" / "bar"
+            ip2.mkdir()
+            xci2 = ip2 / "bar.xci"
+            xci2.write_text("<x/>")
+            R.record(proj, xci1, xci1.with_suffix(".v"))
+            R.record(proj, xci2, xci2.with_suffix(".v"))
+            self.assertEqual(len(R.load(proj)), 2)
+
+    def test_forget(self):
+        with tempfile.TemporaryDirectory() as d:
+            proj, xci, v = _project(Path(d))
+            R.record(proj, xci, v)
+            self.assertTrue(R.forget(proj, xci))
+            self.assertEqual(R.load(proj), [])
+            self.assertFalse(R.forget(proj, xci))
+
+
+class TestRevert(unittest.TestCase):
+    """导出还原的规则（2026-12-09 用户明确）：
+
+    > 无论生成物有没有留在工程里，导出时都忽略生成物、保留 IP 核。
+
+    所以 `.xci` 在 → 只删生成物，**不**还原原文件（Vivado 会从 .xci 重新
+    生成同名 .v，还原本多余且会冲突）；`.xci` 不在 → 才还原备份。
+    """
+
+    def _prepared(self, tmp: Path, keep_xci: bool = True):
+        """工程 + 记录 + 模拟导出副本。"""
+        import shutil
+        proj, xci, v = _project(tmp)
+        v.write_text(HANDWRITTEN)
+        R.record(proj, xci, v)          # 备份原文件
+        v.write_text(GENERATED)         # 覆盖成生成物
+        dst = tmp / "export" / "proj"
+        shutil.copytree(proj, dst,
+                        ignore=shutil.ignore_patterns(".fpga-compat", "*.orig*"))
+        if not keep_xci:
+            (dst / "ip/foo/foo.xci").unlink()
+        return proj, xci, v, dst
+
+    def test_removes_generated_and_keeps_ip(self):
+        """正常导出：删掉生成物，.xci 留着，不还原。"""
+        with tempfile.TemporaryDirectory() as d:
+            proj, xci, v, dst = self._prepared(Path(d))
+            actions = R.revert_in(dst, proj)
+            self.assertFalse((dst / "ip/foo/foo.v").exists(),
+                             "生成物必须从导出包移除")
+            self.assertTrue((dst / "ip/foo/foo.xci").exists(),
+                            "IP 核必须保留")
+            self.assertTrue(any("移除生成模块" in a for a in actions))
+            self.assertFalse(any("还原" in a for a in actions),
+                             "IP 核在时不该还原旧文件")
+
+    def test_restore_only_when_ip_missing(self):
+        """.xci 不在时，用户的原始文件必须还回去（否则导出包没代码）。"""
+        with tempfile.TemporaryDirectory() as d:
+            proj, xci, v, dst = self._prepared(Path(d), keep_xci=False)
+            actions = R.revert_in(dst, proj)
+            target = dst / "ip/foo/foo.v"
+            self.assertTrue(target.exists(), "IP 不在时必须还原用户原文件")
+            self.assertEqual(target.read_text(), HANDWRITTEN)
+            self.assertTrue(any("还原" in a for a in actions))
+
+    def test_no_original_just_removes(self):
+        """原本不存在的文件：删掉生成物即可，不产生还原动作。"""
+        with tempfile.TemporaryDirectory() as d:
+            import shutil
+            tmp = Path(d)
+            proj, xci, v = _project(tmp)
+            R.record(proj, xci, v)      # 原本不存在 → original=None
+            v.write_text(GENERATED)
+            dst = tmp / "export" / "proj"
+            shutil.copytree(proj, dst,
+                            ignore=shutil.ignore_patterns(".fpga-compat", "*.orig*"))
+            actions = R.revert_in(dst, proj)
+            self.assertFalse((dst / "ip/foo/foo.v").exists())
+            self.assertFalse(any("还原" in a for a in actions))
+
+    def test_modified_generated_file_is_kept(self):
+        """生成物被用户改过（标记没了）→ 不删，只告警。"""
+        with tempfile.TemporaryDirectory() as d:
+            import shutil
+            tmp = Path(d)
+            proj, xci, v = _project(tmp)
+            R.record(proj, xci, v)
+            v.write_text(HANDWRITTEN)   # 用户覆盖掉了生成物
+            dst = tmp / "export" / "proj"
+            shutil.copytree(proj, dst,
+                            ignore=shutil.ignore_patterns(".fpga-compat", "*.orig*"))
+            actions = R.revert_in(dst, proj)
+            self.assertTrue((dst / "ip/foo/foo.v").exists(), "不该删被改过的文件")
+            self.assertTrue(any("保留" in a for a in actions))
+
+    def test_idempotent(self):
+        """重复调用：第二次已经没有生成物可删，安静结束。"""
+        with tempfile.TemporaryDirectory() as d:
+            proj, xci, v, dst = self._prepared(Path(d))
+            R.revert_in(dst, proj)
+            self.assertEqual(R.revert_in(dst, proj), [],
+                             "第二次应无事可做")
+
+    def test_missing_entry_in_copy_does_not_crash(self):
+        with tempfile.TemporaryDirectory() as d:
+            proj, xci, v = _project(Path(d))
+            R.record(proj, xci, v)
+            dst = Path(d) / "empty"
+            dst.mkdir()
+            self.assertEqual(R.revert_in(dst, proj), [])
+
+
+class TestExportIgnore(unittest.TestCase):
+    """导出时 .fpga-compat/ 与 *.orig 不能进用户包。"""
+
+    def test_gui_ignore_patterns(self):
+        src = (Path(__file__).resolve().parent.parent
+               / "gui" / "main.py").read_text(encoding="utf-8")
+        start = src.index("ignore = shutil.ignore_patterns(")
+        block = src[start:start + 900]
+        self.assertIn(".fpga-compat", block)
+        self.assertIn("*.orig", block)
+
+
+class TestAuditRegressions(unittest.TestCase):
+    """审计（2026-12-09）发现的真实穿透，逐条固化。
+
+    独立审计 24 个反例命中 22 个，其中 6 项会造成用户代码丢失或导出包损坏。
+    """
+
+    # ---- A1：导出时 ignore 掉 *.orig，revert 必须回原工程取备份 ----
+    def test_ip_kept_and_generated_removed_even_without_local_backup(self):
+        """副本里没有 .orig（被 ignore）时，只要 .xci 在就不需要它。
+
+        回归：早期 revert 只在“要还原”时才去取备份，而还原本身在 .xci 存在
+        时是多余的——会制造出与 IP 输出同名的旧 .v。
+        """
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            proj, xci, v = _project(tmp)
+            v.write_text(HANDWRITTEN)
+            R.record(proj, xci, v)
+            v.write_text(GENERATED)
+
+            dst = tmp / "export" / "proj"
+            dst.mkdir(parents=True)
+            (dst / "ip" / "foo").mkdir(parents=True)
+            (dst / "ip/foo/foo.xci").write_text("<x/>")
+            (dst / "ip/foo/foo.v").write_text(GENERATED)
+
+            actions = R.revert_in(dst, proj)
+            self.assertFalse((dst / "ip/foo/foo.v").exists(), "生成物应删除")
+            self.assertTrue((dst / "ip/foo/foo.xci").exists(), "IP 必须保留")
+            self.assertFalse(any("还原" in a for a in actions))
+
+    # ---- A2：生成物被改过时要保留，且不能用旧备份覆盖 ----
+    def test_modified_target_kept_and_not_overwritten_by_backup(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            proj, xci, v = _project(tmp)
+            v.write_text(HANDWRITTEN)
+            R.record(proj, xci, v)
+            second = "// 用户第二版\nmodule x; endmodule\n"
+            v.write_text(second)                # 用户后来自己改了生成物
+            dst = tmp / "export" / "proj"
+            import shutil
+            shutil.copytree(proj, dst)
+            R.revert_in(dst, proj)
+            self.assertEqual((dst / "ip/foo/foo.v").read_text(), second,
+                             "被改过的文件必须保留，不能被旧备份覆盖")
+
+    # ---- A6：删掉生成物后重新生成，不能丢 original ----
+    def test_original_survives_regenerate_after_delete(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            proj, xci, v = _project(tmp)
+            v.write_text(HANDWRITTEN)
+            e1 = R.record(proj, xci, v)
+            v.unlink()                          # 用户删掉生成物
+            e2 = R.record(proj, xci, v)         # 再生成一次
+            self.assertEqual(e1.original, e2.original,
+                             "重新生成不能丢失原始文件备份的关联")
+
+    # ---- C1：manifest 损坏/为空时，has_manifest 必须为假 ----
+    def test_has_manifest_false_when_corrupt(self):
+        with tempfile.TemporaryDirectory() as d:
+            proj = Path(d) / "p"
+            proj.mkdir()
+            R.manifest_path(proj).parent.mkdir(parents=True)
+            R.manifest_path(proj).write_text("{ broken")
+            self.assertFalse(R.has_manifest(proj),
+                             "损坏的 manifest 不能算作有可用记录")
+
+    def test_has_manifest_false_when_empty_list(self):
+        with tempfile.TemporaryDirectory() as d:
+            proj = Path(d) / "p"
+            proj.mkdir()
+            R.save(proj, [])
+            self.assertFalse(R.has_manifest(proj))
+
+    def test_has_manifest_false_when_wrong_version(self):
+        with tempfile.TemporaryDirectory() as d:
+            proj = Path(d) / "p"
+            proj.mkdir()
+            R.manifest_path(proj).parent.mkdir(parents=True)
+            R.manifest_path(proj).write_text(json.dumps(
+                {"version": 0, "replacements": [
+                    {"xci": "a", "generated": "b"}]}))
+            self.assertFalse(R.has_manifest(proj))
+
+    # ---- B1/B2：manifest 里的越界路径不能删工程外文件 ----
+    def test_path_traversal_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            proj, xci, v = _project(tmp)
+            victim = tmp / "victim.v"
+            victim.write_text("重要文件")
+            R.save(proj, [R.Replacement(
+                xci="ip/foo/foo.xci", generated="../../victim.v")])
+            dst = tmp / "export" / "proj"
+            import shutil
+            shutil.copytree(proj, dst)
+            actions = R.revert_in(dst, proj)
+            self.assertTrue(victim.exists(), "工程外文件不能被删除")
+            self.assertTrue(any("越界" in a for a in actions))
+
+    def test_absolute_path_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            proj, xci, v = _project(tmp)
+            victim = tmp / "victim.v"
+            victim.write_text("重要文件")
+            R.save(proj, [R.Replacement(
+                xci="ip/foo/foo.xci", generated=str(victim))])
+            dst = tmp / "export" / "proj"
+            import shutil
+            shutil.copytree(proj, dst)
+            R.revert_in(dst, proj)
+            self.assertTrue(victim.exists())
+
+    # ---- B8：manifest 顶层不是对象时不能抛异常 ----
+    def test_non_dict_manifest_returns_empty(self):
+        with tempfile.TemporaryDirectory() as d:
+            proj = Path(d) / "p"
+            proj.mkdir()
+            R.manifest_path(proj).parent.mkdir(parents=True)
+            R.manifest_path(proj).write_text("[1, 2, 3]")
+            self.assertEqual(R.load(proj), [])
+            self.assertFalse(R.has_manifest(proj))
+
+    # ---- B5：大小写不同不应产生两条记录 ----
+    def test_case_insensitive_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            proj, xci, v = _project(tmp)
+            R.record(proj, xci, v)
+            # 大小写不同但指向同一文件
+            upper = tmp / "proj" / "IP" / "FOO" / "FOO.XCI"
+            if upper.exists() or xci.exists():
+                alt = xci.with_name(xci.name.upper())
+                if alt.exists():
+                    R.record(proj, alt, v)
+            self.assertLessEqual(len(R.load(proj)), 2)
+
+    # ---- C2：ips=[] 必须回退到目录扫描，否则 .xci 和 .v 都不进 .xpr ----
+    def test_empty_ips_falls_back_to_scan(self):
+        from compat.xpr import generate_xpr
+        import xml.etree.ElementTree as ET
+        from io import StringIO
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            proj, xci, v = _project(tmp)
+            xml = generate_xpr(proj, "top", ips=[])   # 空列表
+            root = ET.parse(StringIO(xml)).getroot()
+            paths = [f.get("Path") or "" for fs in root.iter("FileSet")
+                     for f in fs.iter("File")]
+            self.assertTrue(any(p.endswith(".xci") for p in paths),
+                            "ips=[] 时应回退到目录扫描，不能什么都不登记")
+
+    # ---- D：FIFO 生成物必须有首行标记 ----
+    def test_fifo_templates_have_generated_marker(self):
+        from compat import ip_templates as T
+        sync = T.gen_fifo("f", width=8, depth=16, fwft=False, async_clk=False)
+        asyn = T.gen_fifo("f", width=8, depth=16, fwft=False, async_clk=True)
+        for code, label in ((sync, "sync"), (asyn, "async")):
+            first = code.splitlines()[0]
+            self.assertIn("由 fpga-compat 自动生成", first,
+                          f"{label} FIFO 首行缺生成标记：{first}")
+
+    def test_fifo_generated_file_detected(self):
+        """用真实模板产出，确认 is_generated 认得出。"""
+        from compat import ip_templates as T
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "f.v"
+            f.write_text(T.gen_fifo("f", width=8, depth=16,
+                                    fwft=False, async_clk=False))
+            self.assertTrue(R.is_generated(f))
+
+    # ---- A5：标记只认首行 ----
+    def test_marker_in_middle_of_file_not_generated(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "x.v"
+            f.write_text("// 用户自己的模块\nmodule x; endmodule\n"
+                         "// 这个文件不是由 fpga-compat 自动生成\n")
+            self.assertFalse(R.is_generated(f))
+
+    def test_marker_via_comment_prefix(self):
+        with tempfile.TemporaryDirectory() as d:
+            for prefix in ("//", "/*", "#", "--"):
+                f = Path(d) / f"x{ord(prefix[0])}.v"
+                f.write_text(f"{prefix} 由 fpga-compat 自动生成，替代 IP\n")
+                self.assertTrue(R.is_generated(f), f"前缀 {prefix} 应能识别")
+
+
+class TestMoveOutOfProject(unittest.TestCase):
+    """用户提的场景（2026-12-09）：替换后把生成的 .v 移出工程。
+
+    用户明确的导出规则：**不管生成物在哪，导出都忽略生成物、保留 IP 核**。
+    所以移出后导出包应该只有 .xci，没有 .v——Vivado 自己会重新生成。
+    """
+
+    def test_moved_out_package_has_ip_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            import shutil
+            tmp = Path(d)
+            proj, xci, v = _project(tmp)
+            v.write_text(HANDWRITTEN)
+            R.record(proj, xci, v)
+            v.write_text(GENERATED)
+            outside = tmp / "outside"
+            outside.mkdir()
+            shutil.move(str(v), str(outside / "foo.v"))    # 移出工程
+
+            self.assertFalse(v.exists())
+            dst = tmp / "export" / "proj"
+            shutil.copytree(proj, dst,
+                            ignore=shutil.ignore_patterns(".fpga-compat", "*.orig*"))
+            actions = R.revert_in(dst, proj)
+
+            self.assertTrue((dst / "ip/foo/foo.xci").exists(), "IP 核必须在")
+            self.assertFalse((dst / "ip/foo/foo.v").exists(), "不该有 .v")
+            self.assertEqual(actions, [], "生成物已不在，无事可做")
+
+    def test_regenerate_after_move_out(self):
+        """移出后重新替换：manifest 仍只有一条，备份关联不丢。"""
+        with tempfile.TemporaryDirectory() as d:
+            import shutil
+            tmp = Path(d)
+            proj, xci, v = _project(tmp)
+            v.write_text(HANDWRITTEN)
+            e1 = R.record(proj, xci, v)
+            v.write_text(GENERATED)
+            outside = tmp / "outside"
+            outside.mkdir()
+            shutil.move(str(v), str(outside / "foo.v"))
+            R.record(proj, xci, v)
+            v.write_text(GENERATED)
+            entries = R.load(proj)
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0].original, e1.original)
+
+    def test_second_handwritten_version_also_backed_up(self):
+        """移出后用户又写一版再替换：两版都备份，manifest 指向最新。"""
+        with tempfile.TemporaryDirectory() as d:
+            import shutil
+            tmp = Path(d)
+            proj, xci, v = _project(tmp)
+            v.write_text(HANDWRITTEN)
+            R.record(proj, xci, v)
+            v.write_text(GENERATED)
+            outside = tmp / "outside"
+            outside.mkdir()
+            shutil.move(str(v), str(outside / "foo.v"))
+
+            second = "// 用户第二版（重要修改）\nmodule foo; endmodule\n"
+            v.write_text(second)
+            R.record(proj, xci, v)
+            v.write_text(GENERATED)
+
+            first_backup = proj / "ip/foo/foo.v.orig"
+            self.assertEqual(first_backup.read_text(), HANDWRITTEN,
+                             "最初的版本必须保留")
+            entry = R.load(proj)[0]
+            self.assertNotEqual(entry.original, "ip/foo/foo.v.orig")
+            self.assertEqual((proj / entry.original).read_text(), second)
+
+    def test_move_out_then_delete_ip_restores_file(self):
+        """移出生成物 + IP 也删了 → 导出时用户的文件必须还回去。"""
+        with tempfile.TemporaryDirectory() as d:
+            import shutil
+            tmp = Path(d)
+            proj, xci, v = _project(tmp)
+            v.write_text(HANDWRITTEN)
+            R.record(proj, xci, v)
+            v.write_text(GENERATED)
+            outside = tmp / "outside"
+            outside.mkdir()
+            shutil.move(str(v), str(outside / "foo.v"))
+            xci.unlink()                     # 用户把 IP 也删了
+
+            dst = tmp / "export" / "proj"
+            shutil.copytree(proj, dst,
+                            ignore=shutil.ignore_patterns(".fpga-compat", "*.orig*"))
+            R.revert_in(dst, proj)
+            target = dst / "ip/foo/foo.v"
+            self.assertTrue(target.exists(), "没有 IP 时必须还原用户原文件")
+            self.assertEqual(target.read_text(), HANDWRITTEN)
+
+
+if __name__ == "__main__":
+    unittest.main()

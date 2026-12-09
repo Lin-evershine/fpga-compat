@@ -170,6 +170,62 @@ def _write_cache(current: str, result: CheckResult) -> None:
         pass
 
 
+def latest_tag_via_web(timeout: float = 8.0) -> str | None:
+    """从网页重定向拿最新 tag，**不消耗 GitHub API 配额**。
+
+    `https://github.com/<owner>/<repo>/releases/latest` 会 302 到
+    `.../releases/tag/vX.Y`。这个请求走的是网页，不受匿名 API 的
+    60 次/小时限制——2026-12-09 实测：额度 0/60 时它照样返回 302。
+
+    拿不到（网络问题、仓库不存在）返回 None。
+    """
+    if API_LATEST.endswith("/releases/latest"):
+        web = API_LATEST[: -len("/releases/latest")].replace(
+            "https://api.github.com/repos/", "https://github.com/")
+    else:
+        web = f"https://github.com/{REPO}"
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **kw):
+            return None          # 不跟随，我们要读 Location
+
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        opener.open(f"{web}/releases/latest", timeout=timeout)
+    except urllib.error.HTTPError as e:
+        # 302/301 会以 HTTPError 形式抛出（因为不跟随）
+        loc = e.headers.get("Location") or ""
+        if "/releases/tag/" in loc:
+            return loc.rstrip("/").rsplit("/", 1)[-1]
+        return None
+    except (urllib.error.URLError, OSError, TimeoutError):
+        return None
+    return None
+
+
+def asset_url_for(tag: str) -> str:
+    """按 GitHub 的固定命名规则拼下载地址（无需查 API）。
+
+    Release 附件名一直是 `<prefix>_<tag>.tar.gz`，所以确认有更新后可以
+    直接拼 URL，不必再问一次 API。
+    """
+    return (f"https://github.com/{REPO}/releases/download/"
+            f"{tag}/{ASSET_PREFIX}_{tag}.tar.gz")
+
+
+def url_exists(url: str, timeout: float = 8.0) -> bool:
+    """HEAD 一下看下载地址在不在（同样不消耗 API 配额）。"""
+    try:
+        req = urllib.request.Request(
+            url, method="HEAD", headers={"User-Agent": "fpga-compat-updater"})
+        with urllib.request.urlopen(req, timeout=timeout):
+            return True
+    except urllib.error.HTTPError as e:
+        return e.code in (200, 302)
+    except (urllib.error.URLError, OSError, TimeoutError):
+        return False
+
+
 def check_latest(current: str | None = None,
                  timeout: float = 8.0,
                  use_cache: bool = True) -> CheckResult:
@@ -186,6 +242,30 @@ def check_latest(current: str | None = None,
         if cached:
             return cached
 
+    # ---- 主路径：网页重定向，不消耗 API 配额 ----
+    #
+    # 匿名 API 每小时只有 60 次，反复启动应用很容易耗尽（2026-12-09 实测
+    # 0/60，导致升级通道被自己的检查堵死）。网页重定向和附件下载地址都
+    # 不受这个限制，所以优先走它们，只有需要 Release 说明时才碰 API。
+    tag = latest_tag_via_web(timeout=timeout)
+    if tag:
+        if not is_newer(tag, current):
+            result = CheckResult(CheckResult.UP_TO_DATE)
+            _write_cache(current, result)
+            return result
+        url = asset_url_for(tag)
+        if url_exists(url, timeout=timeout):
+            info = ReleaseInfo(
+                tag=tag, name=tag, body="",
+                html_url=f"https://github.com/{REPO}/releases/tag/{tag}",
+                asset_url=url, asset_size=0,
+                asset_name=f"{ASSET_PREFIX}_{tag}.tar.gz")
+            result = CheckResult(CheckResult.OK, info)
+            _write_cache(current, result)
+            return result
+        # 附件名不符合约定 → 退到 API 查真实 asset（这时才消耗一次配额）
+
+    # ---- 备用：API（可能限流）----
     try:
         req = urllib.request.Request(
             API_LATEST,

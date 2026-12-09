@@ -13,6 +13,8 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+import urllib.error
+import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -74,6 +76,8 @@ class TestCheckLatest(unittest.TestCase):
         """在隔离的临时缓存目录下调用 check_latest。"""
         with tempfile.TemporaryDirectory() as d, \
              mock.patch.dict("os.environ", {"FPGA_COMPAT_CACHE_DIR": d}), \
+             mock.patch.object(updater, "latest_tag_via_web",
+                               return_value=None), \
              mock.patch.object(updater.urllib.request, "urlopen",
                                fake_response(payload)):
             return updater.check_latest(current, use_cache=use_cache)
@@ -135,6 +139,7 @@ class TestCheckLatest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d, \
              mock.patch.dict("os.environ", {"FPGA_COMPAT_CACHE_DIR": d}), \
+             mock.patch.object(updater, "latest_tag_via_web", return_value=None), \
              mock.patch.object(updater.urllib.request, "urlopen", boom):
             r = updater.check_latest("1.2", use_cache=False)
         self.assertEqual(r.status, updater.CheckResult.RATE_LIMITED)
@@ -146,6 +151,7 @@ class TestCheckLatest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d, \
              mock.patch.dict("os.environ", {"FPGA_COMPAT_CACHE_DIR": d}), \
+             mock.patch.object(updater, "latest_tag_via_web", return_value=None), \
              mock.patch.object(updater.urllib.request, "urlopen", boom):
             r = updater.check_latest("1.2", use_cache=False)
         self.assertEqual(r.status, updater.CheckResult.NETWORK)
@@ -171,6 +177,7 @@ class TestCache(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d, \
              mock.patch.dict("os.environ", {"FPGA_COMPAT_CACHE_DIR": d}), \
+             mock.patch.object(updater, "latest_tag_via_web", return_value=None), \
              mock.patch.object(updater.urllib.request, "urlopen", counting):
             r1 = updater.check_latest("1.2")
             r2 = updater.check_latest("1.2")
@@ -197,6 +204,7 @@ class TestCache(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d, \
              mock.patch.dict("os.environ", {"FPGA_COMPAT_CACHE_DIR": d}), \
+             mock.patch.object(updater, "latest_tag_via_web", return_value=None), \
              mock.patch.object(updater.urllib.request, "urlopen", counting):
             updater.check_latest("1.2")
             updater.check_latest("1.3")     # 版本变了 → 应重新请求
@@ -274,6 +282,97 @@ class TestExtract(unittest.TestCase):
                 tf.add(f, arcname="x.txt")
             with self.assertRaises(RuntimeError):
                 updater.extract_app(archive, Path(d) / "out")
+
+
+class TestZeroQuotaDetection(unittest.TestCase):
+    """2026-12-09 事故：匿名 API 额度 0/60 时，v1.4 的更新检查彻底失效。
+
+    升级通道被自己的检查堵死。修法是主路径改走网页重定向 + 按命名规则拼
+    下载地址，都不消耗 API 配额。
+    """
+
+    def test_latest_tag_via_web_parses_location(self):
+        """302 的 Location 里能取出 tag。"""
+        import urllib.error
+
+        def fake_open(url, timeout=None):
+            raise urllib.error.HTTPError(
+                url, 302, "Found",
+                {"Location": "https://github.com/o/r/releases/tag/v9.9"}, None)
+
+        with mock.patch.object(urllib.request, "build_opener") as bo:
+            bo.return_value.open = fake_open
+            tag = updater.latest_tag_via_web()
+        self.assertEqual(tag, "v9.9")
+
+    def test_latest_tag_via_web_returns_none_on_failure(self):
+        def boom(url, timeout=None):
+            raise OSError("no network")
+
+        with mock.patch.object(urllib.request, "build_opener") as bo:
+            bo.return_value.open = boom
+            self.assertIsNone(updater.latest_tag_via_web())
+
+    def test_asset_url_follows_naming_convention(self):
+        url = updater.asset_url_for("v1.6")
+        self.assertTrue(url.endswith("/releases/download/v1.6/"
+                                    "FPGA_Compat_macOS_v1.6.tar.gz"))
+
+    def test_check_latest_uses_web_path_when_available(self):
+        """网页路径可用时，完全不碰 API。"""
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch.dict("os.environ", {"FPGA_COMPAT_CACHE_DIR": d}), \
+             mock.patch.object(updater, "latest_tag_via_web",
+                               return_value="v1.6"), \
+             mock.patch.object(updater, "url_exists", return_value=True), \
+             mock.patch.object(updater.urllib.request, "urlopen") as api:
+            r = updater.check_latest("1.5", use_cache=False)
+        self.assertTrue(r.has_update)
+        self.assertEqual(r.info.tag, "v1.6")
+        api.assert_not_called()
+
+    def test_check_latest_falls_back_to_api_when_web_fails(self):
+        """网页路径失败时，退回 API。"""
+        payload = {
+            "tag_name": "v1.6", "name": "x", "body": "说明", "html_url": "",
+            "assets": [{"name": "FPGA_Compat_macOS_v1.6.tar.gz", "size": 10,
+                        "browser_download_url": "https://e/a.tar.gz"}],
+        }
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch.dict("os.environ", {"FPGA_COMPAT_CACHE_DIR": d}), \
+             mock.patch.object(updater, "latest_tag_via_web", return_value=None), \
+             mock.patch.object(updater.urllib.request, "urlopen",
+                               fake_response(payload)):
+            r = updater.check_latest("1.5", use_cache=False)
+        self.assertTrue(r.has_update)
+        self.assertEqual(r.info.tag, "v1.6")
+
+    def test_check_latest_web_says_up_to_date(self):
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch.dict("os.environ", {"FPGA_COMPAT_CACHE_DIR": d}), \
+             mock.patch.object(updater, "latest_tag_via_web",
+                               return_value="v1.5"):
+            r = updater.check_latest("1.5", use_cache=False)
+        self.assertFalse(r.has_update)
+        self.assertEqual(r.status, updater.CheckResult.UP_TO_DATE)
+
+    def test_missing_asset_falls_through_to_api(self):
+        """网页给的附件名不存在（命名改了）→ 退回 API 找真实 asset。"""
+        payload = {
+            "tag_name": "v1.6", "name": "x", "body": "", "html_url": "",
+            "assets": [{"name": "FPGA_Compat_macOS_v1.6.zip", "size": 10,
+                        "browser_download_url": "https://e/a.zip"}],
+        }
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch.dict("os.environ", {"FPGA_COMPAT_CACHE_DIR": d}), \
+             mock.patch.object(updater, "latest_tag_via_web",
+                               return_value="v1.6"), \
+             mock.patch.object(updater, "url_exists", return_value=False), \
+             mock.patch.object(updater.urllib.request, "urlopen",
+                               fake_response(payload)):
+            r = updater.check_latest("1.5", use_cache=False)
+        self.assertTrue(r.has_update)
+        self.assertTrue(r.info.asset_name.endswith(".zip"))
 
 
 if __name__ == "__main__":

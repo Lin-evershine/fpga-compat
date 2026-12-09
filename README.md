@@ -90,9 +90,14 @@ Two details worth knowing:
 - **No `xattr -cr` needed.** Only files downloaded *by a browser* carry the
   `com.apple.quarantine` attribute that Gatekeeper checks. Downloads performed
   by the app itself do not, so the replaced bundle launches directly.
-- **The check is cached for 24 h.** Unauthenticated GitHub API calls are
-  limited to 60/h per IP; startup checks are silent on failure and only the
-  manual *Help → Check for updates…* reports the reason (network vs. rate limit).
+- **The check doesn't use the GitHub API by default.** It reads the 302 that
+  `…/releases/latest` redirects to, then builds the asset URL from the release
+  naming convention — neither counts against the 60/h unauthenticated API
+  quota. The API is only touched when the web path can't find the asset.
+  Before v1.6 the check went straight to the API, so exhausting the quota
+  (which happened during development) left the upgrade channel dead.
+- **Results are cached for 24 h.** Startup checks are silent on failure; only
+  the manual *Help → Check for updates…* reports the reason.
 
 ### Memory inference checks
 

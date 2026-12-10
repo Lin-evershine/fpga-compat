@@ -12,7 +12,11 @@ a = Analysis(
     ['gui/main.py'],
     pathex=_EXTRA_PATHS,
     binaries=[],
-    datas=[('compat', 'compat'), ('gui', 'gui')],
+    # 工具链跟着 app 一起分发——用户双击就能用，不需要另装。
+    # 目标路径必须是 Contents/Resources/tools：gui/main.py 的 _find_tools()
+    # 第一优先级就是这里（_ROOT.parent / "Resources" / "tools"）。
+    datas=[('compat', 'compat'), ('gui', 'gui'),
+           ('dist_tools', 'tools')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
@@ -54,5 +58,6 @@ app = BUNDLE(
     coll,
     name='FPGA Compat.app',
     icon='icon.icns',
-    bundle_identifier=None,
+    bundle_identifier='com.fpga-compat.app',
+    version='2.0',
 )

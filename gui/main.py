@@ -2058,7 +2058,7 @@ class MainWindow(QMainWindow):
         self.proc.setWorkingDirectory(str(cwd or self.project_root or ROOT))
         env = os.environ.copy()
         env["PATH"] = f"{TOOLS / '.toolchain' / 'oss-cad-suite' / 'bin'}:{env.get('PATH','')}"
-        env["PYTHONPATH"] = ":".join([str(ROOT/'.pylib'), str(ROOT/'prjxray'), env.get('PYTHONPATH','')])
+        env["PYTHONPATH"] = ":".join([str(TOOLS/'.pylib'), str(TOOLS/'prjxray'), env.get('PYTHONPATH','')])
         env["CCACHE_DIR"] = str(TOOLS / '.ccache')
         self.proc.setProcessEnvironment(_to_qenv(env))
         self.proc.readyReadStandardOutput.connect(self._read_out)
@@ -2592,7 +2592,7 @@ ls -lh {top}.bit
         self.proc.setWorkingDirectory(str(self.project_root))
         env = os.environ.copy()
         env["PATH"] = f"{TOOLS / '.toolchain' / 'oss-cad-suite' / 'bin'}:{env.get('PATH','')}"
-        env["PYTHONPATH"] = ":".join([str(ROOT / '.pylib'), str(ROOT / 'prjxray'), env.get('PYTHONPATH','')])
+        env["PYTHONPATH"] = ":".join([str(TOOLS / '.pylib'), str(TOOLS / 'prjxray'), env.get('PYTHONPATH','')])
         self.proc.setProcessEnvironment(_to_qenv(env))
         self.proc.readyReadStandardOutput.connect(self._read_out)
         self.proc.readyReadStandardError.connect(self._read_err)

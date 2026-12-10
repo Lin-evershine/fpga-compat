@@ -15,7 +15,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 PYSIDE_VERSION="6.8.3"
-FW="dist_tools/.toolchain/oss-cad-suite/Frameworks"
+FW="tools/.toolchain/oss-cad-suite/Frameworks"
 FW_BACKUP="/tmp/oss_fw_backup_$$"
 
 # 保证无论怎么退出都把 Frameworks 放回原位
@@ -58,7 +58,9 @@ else
 fi
 
 echo "[5/5] 打 tar.gz"
-rm -f dist/FPGA_Compat_macOS_v*.tar.gz
+# 只删**当前版本**的旧包。早先用 v* 通配，把 dist/ 里 v1.7 的历史发布包
+# 一起删了——那是不可恢复的（GitHub Release 上还有，但本地没了）。
+rm -f "dist/FPGA_Compat_macOS_v${APP_VER}.tar.gz"
 tar czf "dist/FPGA_Compat_macOS_v${APP_VER}.tar.gz" -C dist "FPGA Compat.app"
 ls -lh "dist/FPGA_Compat_macOS_v${APP_VER}.tar.gz" | awk '{print "      ", $5, $9}'
 

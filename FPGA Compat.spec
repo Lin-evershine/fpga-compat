@@ -9,33 +9,47 @@
 #
 import os
 
+# 依赖可能装在用户目录的 .pylib（而非 site-packages），需显式加入搜索路径。
+# 用环境变量 FPGA_COMPAT_PYLIB 覆盖；默认 ~/.pylib，不存在就留空。
+_pylib = os.environ.get("FPGA_COMPAT_PYLIB") or os.path.join(
+    os.path.expanduser("~"), ".pylib")
+_EXTRA_PATHS = [_pylib] if os.path.isdir(_pylib) else []
+
 
 def _tool_data():
-    """把 dist_tools 收进 app，但**排除 Frameworks**。
+    """把 tools/ 收进 app —— **跟随符号链接**，因为 tools/ 里全是指向真库的链接。
 
-    oss-cad-suite 自带一整套 Qt（给 gtkwave 用，130 个 framework、140M、版本 6.10）。
-    PyInstaller 处理 datas 时会把 .framework 当共享库收集，直接覆盖 PySide6 的 6.8，
-    打出来的 .app 一启动就 ImportError: Symbol not found（QtCore 版本不匹配）。
+    为什么用 tools/ 而不是 dist_tools/：
+      dist_tools/ 里 nextpnr 只有可执行文件、没有 build/share/（158M 器件数据库），
+      打出来的 app 能过 yosys、到 nextpnr 就报
+        ERROR: init_share_dirname: unable to determine share/ directory!
+      tools/ 是开发时真正在用的那套（nextpnr / prjxray / prjxray-db / .toolchain
+      都指向 ~/大肥鱼/ 下的完整真库），照它打才是完整可用的。
 
-    排掉 Frameworks 后 gtkwave 在包内不可用——fpga-compat 本身不用它。
+    排除 .ccache（编译缓存）。
+    **保留 .pylib** —— 里面是 fasm / yaml 这些 prjxray 脚本的依赖，
+    没有它们 fasm2frames.py 会在第 3 步 import 失败。
+    但要排掉 .pylib 里的 PySide6 / shiboken6 / PyInstaller：
+    app 已经自带一套 PySide6（6.8，和打包进去的 Qt 匹配），
+    两套混在一起会重演版本撞车。
+
+    ⚠️ oss-cad-suite 的 Frameworks 由 build_app.sh 在打包期间物理移走，
+       不能只在这里跳过（PyInstaller 会顺着 @rpath 从磁盘回收 Qt 6.10，
+       覆盖 PySide6 的 6.8，导致 app 启动即崩溃）。
     """
-    base = 'dist_tools'
+    base = 'tools'
     items = []
-    for root, dirs, files in os.walk(base):
-        if 'Frameworks' in dirs:
-            dirs.remove('Frameworks')
+    for root, dirs, files in os.walk(base, followlinks=True):
+        # .ccache 是编译缓存；PySide6 等已由 PyInstaller 自带，不能重复打
+        dirs[:] = [d for d in dirs
+                   if d not in ('.ccache', 'PySide6', 'shiboken6', 'PyInstaller',
+                                '__pycache__')]
         for f in files:
             src = os.path.join(root, f)
             rel = os.path.relpath(root, base)
             dst = 'tools' if rel == '.' else os.path.join('tools', rel)
             items.append((src, dst))
     return items
-
-# 依赖可能装在用户目录的 .pylib（而非 site-packages），需显式加入搜索路径。
-# 用环境变量 FPGA_COMPAT_PYLIB 覆盖；默认 ~/.pylib，不存在就留空。
-_pylib = os.environ.get("FPGA_COMPAT_PYLIB") or os.path.join(
-    os.path.expanduser("~"), ".pylib")
-_EXTRA_PATHS = [_pylib] if os.path.isdir(_pylib) else []
 
 
 a = Analysis(

@@ -29,3 +29,4 @@ prjxray-db/
 
 # PyInstaller 缓存（打包时重定向到这里，避免写用户目录）
 .pyinstaller_cache/
+.backups/

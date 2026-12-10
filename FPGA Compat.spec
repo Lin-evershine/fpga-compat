@@ -1,4 +1,12 @@
 # -*- mode: python ; coding: utf-8 -*-
+#
+# 打包依赖（装到 ~/.pylib）：
+#   PySide6==6.8.3    ← **不要用 6.10.x**：它的 QtCore.framework 版本号是
+#                       "6.10"，而 QtCore.abi3.so 引用的符号是 QtPrivate_6_10_3，
+#                       打出来的 .app 一启动就 ImportError: Symbol not found。
+#                       6.8.3 实测正常。
+#   pyinstaller>=6
+#
 import os
 
 # 依赖可能装在用户目录的 .pylib（而非 site-packages），需显式加入搜索路径。

@@ -832,7 +832,7 @@ class MainWindow(QMainWindow):
         for xci in ips:
             if not xci.exists():
                 continue
-            v = xci.with_suffix(".v")
+            v = self._compat_v_path(xci)
             if v.exists() and self._is_our_verilog(v):
                 continue    # 已经是本鱼生成的替代品
             if (is_blk_mem_gen(str(xci)) or is_clk_wiz(str(xci))
@@ -876,22 +876,66 @@ class MainWindow(QMainWindow):
             return False
         return "由 fpga-compat 自动生成" in head
 
+    @staticmethod
+    def _module_name_of(path: Path) -> str | None:
+        """粗读 .v/.sv 的 module 名，用于按模块名去重。
+
+        只认行首（允许前导空白）的 `module <name>`，跳过注释行。
+        够用：Vivado/工具生成的文件都是标准写法，不玩花活。
+        解析失败返回 None（调用方按「不重复」处理，宁可多读不误删）。
+        """
+        import re as _re
+        try:
+            txt = path.read_text(errors="ignore")
+        except OSError:
+            return None
+        for line in txt.splitlines():
+            s = line.strip()
+            if not s or s.startswith("//") or s.startswith("/*") or s.startswith("*"):
+                continue
+            m = _re.match(r"\s*module\s+([A-Za-z_][A-Za-z0-9_$]*)", line)
+            if m:
+                return m.group(1)
+        return None
+
     def _project_sources(self) -> list[Path]:
-        """工程源文件：优先 .xpr 列表，否则 rtl/。"""
+        """工程源文件：优先 .xpr 列表，否则 rtl/。
+
+        KI-5：必须按**模块名**去重，不能只按路径。
+        lab12 这类工程同时有 ip/ 和 lab12.srcs/ip/ 两份同名 clk_wiz_25MHZ.v，
+        路径不同但模块名相同，两份都进 Yosys 会报 Re-definition。
+        """
         info = getattr(self, "_xpr_info", None)
         if info:
             # .xpr 里的 .v + .xci 旁边生成的 .v（未加入 xpr 的）
             files = []
             seen = set()
+            seen_mods = {}
+            dup_mods = []
+
+            def _add(path: Path):
+                if not (path.exists() and path.suffix in (".v", ".sv")):
+                    return
+                rp = path.resolve()
+                if rp in seen:
+                    return
+                mod = self._module_name_of(path)
+                if mod is not None and mod in seen_mods:
+                    dup_mods.append((mod, seen_mods[mod], path))
+                    return
+                seen.add(rp)
+                if mod is not None:
+                    seen_mods[mod] = path
+                files.append(path)
+
             for f in list(info.get("sources", [])) + list(info.get("generated", [])):
-                if f.exists() and f.suffix in (".v", ".sv") and f.resolve() not in seen:
-                    seen.add(f.resolve())
-                    files.append(f)
+                _add(f)
             for xci in info.get("ips", []):
-                v = xci.with_suffix(".v")
-                if v.exists() and v.resolve() not in seen:
-                    seen.add(v.resolve())
-                    files.append(v)
+                # compat 替代品优先：两者 module 名相同，先到的那份胜出
+                for cand in self._ip_verilog_candidates(xci):
+                    _add(cand)
+            for mod, kept, dropped in dup_mods:
+                print(f"[源列表] 跳过重复模块 {mod}: {dropped}（已用 {kept}）")
             if files:
                 return files
         rtl = self.project_root / "rtl" if self.project_root else None
@@ -934,7 +978,8 @@ class MainWindow(QMainWindow):
                 "约束": [f for f in xpr_info["constrs"] if f.exists()],
                 "仿真": [f for f in xpr_info["sims"] if f.exists()],
                 "IP": [f for f in xpr_info["ips"] if f.exists()]
-                      + [f.with_suffix(".v") for f in xpr_info["ips"] if f.with_suffix(".v").exists()],
+                      + [c for f in xpr_info["ips"]
+                         for c in self._ip_verilog_candidates(f) if c.exists()],
             }
             for name, files in groups.items():
                 if not files:
@@ -985,6 +1030,29 @@ class MainWindow(QMainWindow):
         act.triggered.connect(lambda: self._gen_ip_verilog(p))
         menu.exec(self.tree.mapToGlobal(pos))
 
+    @staticmethod
+    def _compat_v_path(xci: Path) -> Path:
+        """替代模块的落盘路径：`<IP名>_compat.v`，与 .xci 同目录。
+
+        **不覆盖原名 `<IP名>.v`**：那是 Vivado 从 .xci 生成的顶层包装
+        （里面例化 `<IP名>_<impl>.v`，如 clk_wiz 的 `_clk_wiz.v`）。
+        覆盖它 = 把 Vivado 的 MMCM 换掉，导出时还得靠备份救回来。
+        换成 `_compat` 后缀后两者并存，谁都没被破坏。
+
+        模块名仍是原 IP 名（gen_* 用 xci.stem 当 module 名），
+        所以顶层例化不用改。
+        """
+        return xci.with_name(xci.stem + "_compat.v")
+
+    @classmethod
+    def _ip_verilog_candidates(cls, xci: Path) -> list[Path]:
+        """该 IP 可能的 Verilog 实现，**按优先级**：compat 替代品在前，Vivado 原生在后。
+
+        为什么顺序重要：两者 module 名相同，同进 yosys 会重定义。
+        替代品优先 = 开源链用本鱼的实现；原版只作为「Vivado 生成过」的证据。
+        """
+        return [cls._compat_v_path(xci), xci.with_suffix(".v")]
+
     def _write_generated_v(self, xci: Path, code: str,
                            out: Path | None = None) -> Path:
         """写生成模块并登记替换关系。
@@ -994,7 +1062,7 @@ class MainWindow(QMainWindow):
         推断回退永久失效。
         """
         from compat import replacements as _R
-        out = out or xci.with_suffix(".v")
+        out = out or self._compat_v_path(xci)
         # 顺序：先登记（备份被覆盖的原文件成 .orig），再原子地写。
         #
         # 写用临时文件 + os.replace：中途失败不会把用户原有文件截成半截，
@@ -1019,7 +1087,50 @@ class MainWindow(QMainWindow):
                 pass
             self.log.append(f"[IP] 写入失败，已回滚本次替换：{exc}")
             raise
+
+        # 写成功后再改 .xpr：把 <IP>.xci 及同名的 Vivado 生成物移出，加入本鱼的替代模块。
+        # 顺序要紧——先落盘再改 xpr，避免 xpr 指向一个还没写出来的文件。
+        self._swap_ip_in_open_xpr(xci, out)
         return out
+
+    def _swap_ip_in_open_xpr(self, xci: Path, compat_v: Path):
+        """在工作状态的 .xpr 里做「IP → 替代模块」的条目交换（不碰磁盘文件）。
+
+        失败只告警不抛：工程仍能用（源列表会按 compat 优先收），
+        只是 .xpr 里还留着 .xci 条目。
+        """
+        from compat import xpr as _X
+        root = self.project_root
+        if not root:
+            return
+        xpr = root / f"{root.name}.xpr"
+        if not xpr.exists():
+            cands = sorted(root.glob("*.xpr"))
+            if not cands:
+                return
+            xpr = cands[0]
+        try:
+            res = _X.swap_ip_in_xpr(xpr, xci, compat_v)
+        except Exception as exc:
+            self.log.append(f"[IP] 改 .xpr 失败（不影响本次生成）：{exc}")
+            return
+        removed = res.get("removed") or []
+        if removed or res.get("added"):
+            parts = []
+            if removed:
+                parts.append("移出 " + ", ".join(removed))
+            if res.get("added"):
+                parts.append(f"加入 {compat_v.name}")
+            self.log.append(f"[IP] .xpr 条目已更新：{'；'.join(parts)}")
+
+        # .xpr 改了，内存里的快照和文件树必须跟着刷新——
+        # 否则界面还显示刚被移出的 .xci / .v，和 .xpr 说的不一致。
+        try:
+            from compat.xpr import parse_xpr_files
+            self._xpr_info = parse_xpr_files(xpr)
+            self._refresh_tree()
+        except Exception as exc:
+            self.log.append(f"[IP] 刷新工程树失败：{exc}")
 
     def _gen_ip_verilog(self, xci: Path, quiet: bool = False):
         """把 .xci 生成同名同义的 .v，放在它旁边（不进 .xpr）。
@@ -1043,7 +1154,7 @@ class MainWindow(QMainWindow):
             except Exception as e:
                 QMessageBox.warning(self, "生成失败", f"clk_wiz 转换失败：{e}")
                 return
-            out = xci.with_suffix(".v")
+            out = self._compat_v_path(xci)
             self._write_generated_v(xci, code, out)
             info = getattr(self, "_xpr_info", None)
             if info is not None:
@@ -1070,7 +1181,7 @@ class MainWindow(QMainWindow):
             except Exception as e:
                 QMessageBox.warning(self, "生成失败", str(e))
                 return
-            out = xci.with_suffix(".v")
+            out = self._compat_v_path(xci)
             self._write_generated_v(xci, code, out)
             info = getattr(self, "_xpr_info", None)
             if info is not None:
@@ -1115,7 +1226,7 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QMessageBox.warning(self, "生成失败", str(e))
             return
-        out = xci.with_suffix(".v")
+        out = self._compat_v_path(xci)
         self._write_generated_v(xci, code, out)
         # 加入内存里的源文件列表（开源工具链能用），但不写 xpr
         info = getattr(self, "_xpr_info", None)
@@ -1310,6 +1421,37 @@ class MainWindow(QMainWindow):
         return bool(re.match(r".*ip/[^/]+/(synth|sim)$", rel)
                     or "/synth/" in rel or "/sim/" in rel)
 
+    def _xpr_sync_entries(self, paths, add: bool) -> None:
+        """把「加入/移除文件」同步到工作 .xpr。
+
+        .xpr 是唯一真源，任何"工程里多了/少了一个文件"的操作都必须落在这里，
+        否则下次导出按 .xpr 重建时会被抹掉（审计 N1）。
+        失败只记日志，不打断用户的加/删操作。
+        """
+        xpr = self._work_xpr_path()
+        if xpr is None:
+            return
+        from compat import xpr as _X
+        for f in paths:
+            try:
+                if add:
+                    _X.add_file_to_xpr(xpr, f)
+                else:
+                    _X.remove_file_from_xpr(xpr, f)
+            except Exception as exc:
+                self.log.append(f"[工程] 同步 .xpr 失败（{f.name}）：{exc}")
+
+    def _work_xpr_path(self) -> Path | None:
+        """当前工程的 .xpr（工作态真源）。"""
+        root = self.project_root
+        if not root:
+            return None
+        p = root / f"{root.name}.xpr"
+        if p.exists():
+            return p
+        cands = sorted(root.glob("*.xpr"))
+        return cands[0] if cands else None
+
     def _manifest_add(self, *paths: Path) -> None:
         """把新建/加入的文件登记进工程清单。工程没打开或没清单时静默跳过。"""
         if not self.project_root:
@@ -1331,6 +1473,9 @@ class MainWindow(QMainWindow):
                 pm.save(self.project_root, m)
             except OSError as e:
                 self.log.append(f"[工程] 清单保存失败：{e}")
+            # 同步写进 .xpr——它是唯一真源。只写清单的话，
+            # 下次导出会按 .xpr 重建清单，加入的文件被静默抹掉（审计 N1）。
+            self._xpr_sync_entries(paths, add=True)
 
     def _manifest_drop(self, *paths: Path) -> None:
         """从工程清单移除文件（文件本身保留在磁盘上）。"""
@@ -1353,6 +1498,8 @@ class MainWindow(QMainWindow):
                 pm.save(self.project_root, m)
             except OSError as e:
                 self.log.append(f"[工程] 清单保存失败：{e}")
+            # 同步从 .xpr 移除——否则导出时按 .xpr 重建，删掉的又回来（审计 N1）
+            self._xpr_sync_entries(paths, add=False)
 
     def _project_manifest(self):
         """工程文件清单：有就读，没有就按 `.xpr`（或磁盘）初始化并落盘。
@@ -1450,13 +1597,26 @@ class MainWindow(QMainWindow):
         （同名的 .v、_clk_wiz.v、.dcp、.xdc、.xml、.vh …），缺一个就打不开。
         """
         from compat import project_manifest as pm
-        m = self._project_manifest()
+        # xpr 是唯一真源：导出前重新读一次，尊重用户对 .xpr 的任何手改
+        # （包括「从工程移除某文件」这种刻意删除，不能被清单回滚）
+        m = self._manifest_from_xpr_now()
         if m is None:
-            return None, None
-        m = self._reconcile_manifest(m)
+            m = self._project_manifest()
+            if m is None:
+                return None, None
+        elif not m.is_empty():
+            # 把刚读到的事实写回清单，让下次打开时也一致
+            try:
+                pm.save(self.project_root, m)
+            except OSError:
+                pass
+        if not m.is_empty():
+            m = self._reconcile_manifest(m)
+        m = self._manifest_for_export(m)
         resolved = pm.resolve(self.project_root, m)
         keep: set[Path] = set()
-        for key in ("sources", "tb", "constrs", "ips"):
+        # data（hex/coe）也必须进包：Vivado 综合时 $readmemh / .coe 要用到它们
+        for key in ("sources", "tb", "constrs", "ips", "data"):
             for f in resolved[key]:
                 try:
                     keep.add(f.resolve())
@@ -1473,6 +1633,104 @@ class MainWindow(QMainWindow):
                     except OSError:
                         pass
         return keep, resolved
+
+    def _manifest_from_xpr_now(self):
+        """**重新读一次 .xpr**，得到「工程现在到底包含什么」。
+
+        为什么不能直接用缓存/落盘清单：用户随时会改 .xpr（Vivado 里移除文件、
+        手改 XML），而清单只在打开工程时初始化一次。以清单为导出真源的话，
+        用户的删除会被静默回滚——审计 P0-1 就是这么复现出来的。
+
+        返回 Manifest 或 None（没有 .xpr 时由调用方回退到清单）。
+        """
+        from compat import project_manifest as pm
+        from compat.xpr import parse_xpr_files
+        root = self.project_root
+        if not root:
+            return None
+        xpr = root / f"{root.name}.xpr"
+        if not xpr.exists():
+            cands = sorted(root.glob("*.xpr"))
+            if not cands:
+                return None
+            xpr = cands[0]
+        try:
+            info = parse_xpr_files(xpr)
+            return pm.from_xpr_info(root, info)
+        except Exception as exc:
+            self.log.append(f"[工程] 读 .xpr 失败，回退到清单：{exc}")
+            return None
+
+    def _manifest_for_export(self, m):
+        """导出用的清单：把「本地化替换」反向还原成 Vivado 视角。
+
+        工作状态的 .xpr 里，被替换的 IP 是 `<IP>_compat.v`、没有 `<IP>.xci`。
+        导出给 Vivado 时必须反过来：移出 `_compat.v`、把 `<IP>.xci` 加回来。
+        否则包里没有 IP 定义，Vivado 打开就报找不到模块。
+
+        依据是 `.fpga-compat/replacements.json`——只还原「我们动过手脚」的部分，
+        用户手动加的/删的文件不动（.xpr 里是什么就是什么）。
+        """
+        from compat import replacements as _R
+        records = _R.load(self.project_root)
+        if not records:
+            return m
+
+        root = self.project_root.resolve()
+
+        def _rel(p) -> str | None:
+            try:
+                return str(Path(p).resolve().relative_to(root))
+            except (ValueError, OSError):
+                return None
+
+        # compat.v 相对路径 → 原 .xci 相对路径
+        revert_map: dict[str, str] = {}
+        for rec in records:
+            gen = getattr(rec, "generated", "")
+            xci = getattr(rec, "xci", "")
+            if gen and xci:
+                revert_map[gen] = xci
+
+        if not revert_map:
+            return m
+
+        # 「用户手动删除优先」：只有替代模块**当前还在工程里**时才还原。
+        # 用户如果自己把它从 .xpr 移除了，说明他放弃了这个 IP，
+        # 导出时再把 .xci 塞回去就是逆着用户意图做。
+        present = set(m.sources) | set(m.ips) | set(m.data)
+
+        new_sources, new_ips = [], list(m.ips)
+        reverted = []
+        skipped = []
+        for s in m.sources:
+            target = revert_map.get(s)
+            if target:
+                if s not in present:
+                    skipped.append(s)     # 理论不可达（s 本来就来自 m.sources）
+                    continue
+                # 这个源文件是我们的替代品 → 导出时不要它，改成 .xci
+                if target not in new_ips:
+                    new_ips.append(target)
+                reverted.append((s, target))
+            else:
+                new_sources.append(s)
+
+        # 另一类「用户手动删除」：替代品已经从工程里消失，但 .xci 也没回来。
+        # 这种情况不主动补 .xci——以工程现状为准。
+        for gen, xci_rel in revert_map.items():
+            if gen not in present and xci_rel not in present:
+                skipped.append(gen)
+
+        if reverted:
+            for src, xci in reverted:
+                print(f"[导出] 还原 IP：{src} → {xci}")
+        if skipped:
+            for s in dict.fromkeys(skipped):
+                print(f"[导出] 跳过还原 {s}（已不在工程里，按用户手动删除处理）")
+
+        return type(m)(sources=new_sources, tb=list(m.tb), constrs=list(m.constrs),
+                       ips=new_ips, data=list(m.data))
 
     def on_export_xpr(self):
         """导出工程包（zip）：含 .xpr、所有工程文件，排除 IP 生成的 .v。"""
@@ -1495,9 +1753,9 @@ class MainWindow(QMainWindow):
         ip_verilogs = set()
         if info:
             for xci in info.get("ips", []):
-                v = xci.with_suffix(".v")
-                if v.exists():
-                    ip_verilogs.add(v.resolve())
+                for cand in self._ip_verilog_candidates(xci):
+                    if cand.exists():
+                        ip_verilogs.add(cand.resolve())
 
         try:
             # 1. 临时目录：复制工程（排除生成物）
@@ -1545,7 +1803,9 @@ class MainWindow(QMainWindow):
                 return ignored
 
             whitelist, resolved = self._export_whitelist()
-            if whitelist is not None:
+            # 空集合（.xpr 被清空/损坏）不能走白名单分支——那样 dst 目录
+            # 根本不会被创建，后面写 .xpr 直接失败。回落到整目录复制兜底。
+            if whitelist:
                 # 只复制 .xpr 登记过的文件 + IP 目录配套文件
                 copied = 0
                 for f in self.project_root.rglob("*"):
@@ -1629,7 +1889,7 @@ class MainWindow(QMainWindow):
             dst_files = {}
             if resolved is not None:
                 root_abs = self.project_root.resolve()
-                for key in ("sources", "tb", "constrs", "ips"):
+                for key in ("sources", "tb", "constrs", "ips", "data"):
                     items = []
                     for f in resolved[key]:
                         try:
@@ -2281,7 +2541,10 @@ ls -lh {top}.bit
         if self.project_root:
             m = self._project_manifest()
             if m is not None:
-                files = pm.resolve(self.project_root, m)["sources"]
+                # 过滤掉本鱼生成的 IP 替代模块 `<IP>_compat.v`：
+                # 它们的 module 名与原 IP 相同，被选成顶层会直接综合失败（审计 N2）
+                files = [f for f in pm.resolve(self.project_root, m)["sources"]
+                         if not replacements_mod.is_generated(f)]
         if not files:
             info = getattr(self, "_xpr_info", None)
             files = (info.get("sources") or []) if info else []

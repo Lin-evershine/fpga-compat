@@ -22,10 +22,16 @@
 - 用户在 GUI 里加文件、删文件：更新清单
 - **导出前**：与磁盘对照，有差异就告诉人（见 `diff()`），让人确认
 
-## 与 `.xpr` 的关系
+## 与 `.xpr` 的关系（2026-12-10 变更）
 
-清单是唯一的「工程文件」真源；`.xpr` 由清单生成。这样
-「Vivado 看到的文件」和「包里的文件」永远是同一批。
+**`.xpr` 是唯一真源**，清单只是它的衍生物：
+
+- 打开工程 / 导出前：从 `.xpr` 重建清单（`from_xpr_info`）
+- GUI 加/删文件：先改清单，**同时写回 `.xpr`**（`.xpr` 不同步就等于没改）
+- 导出：以 `.xpr` 为准，清单只提供缓存
+
+早先的写法是「清单是真源、`.xpr` 由清单生成」，已被放弃——它会让用户
+手改 `.xpr` 的删除被静默回滚（审计 P0-1）。**不要再按旧方向改回去。**
 """
 
 from __future__ import annotations
@@ -36,6 +42,11 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 MANIFEST_VERSION = 1
+
+# 数据文件扩展名：寄存器/ROM 的初值来源。
+# **唯一真源**——xpr.py 的 data 分类与这里的 from_xpr_info 都用它，
+# 避免"收集时算 data、清单里算 sources"的分裂（P1-2）。
+DATA_EXTS = (".hex", ".coe", ".mif")
 MANIFEST_DIR = ".fpga-compat"
 MANIFEST_NAME = "project.json"
 
@@ -52,9 +63,12 @@ class Manifest:
     tb: list[str] = field(default_factory=list)        # 测试平台
     constrs: list[str] = field(default_factory=list)   # *.xdc
     ips: list[str] = field(default_factory=list)       # *.xci
+    # 数据文件：hex/coe/mif —— $readmemh 的初值来源。
+    # 它们不在 .xpr 之外单独存在，但必须进包，否则 Vivado 综合报找不到文件。
+    data: list[str] = field(default_factory=list)
 
     def all_files(self) -> list[str]:
-        return self.sources + self.tb + self.constrs + self.ips
+        return self.sources + self.tb + self.constrs + self.ips + self.data
 
     def is_empty(self) -> bool:
         return not self.all_files()
@@ -81,7 +95,8 @@ def load(project_dir: Path) -> Manifest | None:
         return [x for x in raw if isinstance(x, str) and x]
 
     m = Manifest(sources=_strs("sources"), tb=_strs("tb"),
-                 constrs=_strs("constrs"), ips=_strs("ips"))
+                 constrs=_strs("constrs"), ips=_strs("ips"),
+                 data=_strs("data"))
     return None if m.is_empty() else m
 
 
@@ -116,7 +131,8 @@ def resolve(project_dir: Path, m: Manifest) -> dict[str, list[Path]]:
         return out
 
     return {"sources": _paths(m.sources), "tb": _paths(m.tb),
-            "constrs": _paths(m.constrs), "ips": _paths(m.ips)}
+            "constrs": _paths(m.constrs), "ips": _paths(m.ips),
+            "data": _paths(m.data)}
 
 
 def from_xpr_info(project_dir: Path, info: dict) -> Manifest:
@@ -132,10 +148,26 @@ def from_xpr_info(project_dir: Path, info: dict) -> Manifest:
                 continue
         return out
 
-    return Manifest(sources=_rel_list(info.get("sources")),
+    # .xpr 的 sources 里混着 .v 和 .hex/.coe，按扩展名拆开——
+    # hex 混进 sources 会被当成 Verilog 送去 yosys，直接报解析错
+    src_all = _rel_list(info.get("sources"))
+    # .xpr 的 sources_1 里混着 Verilog、数据文件、以及 .txt/.tcl 等杂项。
+    # 只有 .v/.sv 是真源文件——其余一律不当 RTL（Vivado 会把 .txt 当源处理，
+    # 综合报语法错）。数据文件单独归 data。
+    def _is_src(s: str) -> bool:
+        # .vh/.svh 是 `include 的依赖，必须算源；.vhd/.vhdl 同理。
+        # 早先只认 .v/.sv/.vhd/.vhdl，把 .vh/.svh 一起丢了（审计 E3）。
+        low = s.lower()
+        return low.endswith((".v", ".sv", ".vh", ".svh", ".vhd", ".vhdl"))
+
+    sources = [s for s in src_all if _is_src(s)]
+    data = [s for s in src_all if s.lower().endswith(DATA_EXTS)]
+
+    return Manifest(sources=sources,
                     tb=_rel_list(info.get("sims")),
                     constrs=_rel_list(info.get("constrs")),
-                    ips=_rel_list(info.get("ips")))
+                    ips=_rel_list(info.get("ips")),
+                    data=data)
 
 
 def from_scan(project_dir: Path) -> Manifest:
@@ -148,6 +180,7 @@ def from_scan(project_dir: Path) -> Manifest:
         tb=[_rel(f, root) for f in files["tb"]],
         constrs=[_rel(f, root) for f in files["constrs"]],
         ips=[_rel(f, root) for f in files["ips"]],
+        data=[_rel(f, root) for f in files.get("data", [])],
     )
 
 
@@ -170,11 +203,15 @@ def add_paths(m: Manifest, rels: list[str]) -> int:
             m.constrs.append(s)
         elif low.endswith(".xci"):
             m.ips.append(s)
+        elif low.endswith(DATA_EXTS):
+            # hex/coe/mif：寄存器初值来源。漏了它们，导出包缺文件、
+            # Vivado 综合时 $readmemh / .coe 找不到源。
+            m.data.append(s)
         else:
             continue
         known.add(s)
         added += 1
-    for attr in ("sources", "tb", "constrs", "ips"):
+    for attr in ("sources", "tb", "constrs", "ips", "data"):
         setattr(m, attr, sorted(set(getattr(m, attr))))
     return added
 
@@ -183,7 +220,7 @@ def drop_paths(m: Manifest, rels: list[str]) -> int:
     """从清单里移除若干相对路径，返回实际移除条数。"""
     drop = set(rels)
     removed = 0
-    for attr in ("sources", "tb", "constrs", "ips"):
+    for attr in ("sources", "tb", "constrs", "ips", "data"):
         cur = getattr(m, attr)
         keep = [x for x in cur if x not in drop]
         removed += len(cur) - len(keep)

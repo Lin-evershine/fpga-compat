@@ -14,6 +14,12 @@ import uuid
 from pathlib import Path
 
 
+# 数据文件扩展名（hex/coe/mif）：寄存器/ROM 的初值来源。
+# **不认 .txt**——太宽泛，会把 README 之类误当内存初值收进包。
+# 必须与 project_manifest.DATA_EXTS 保持一致（有测试盯着）。
+DATA_FILE_EXTS = (".hex", ".coe", ".mif")
+
+
 def _esc(s: str) -> str:
     return (s.replace("&", "&amp;").replace("<", "&lt;")
              .replace(">", "&gt;").replace('"', "&quot;"))
@@ -34,6 +40,74 @@ def collect_project_files(project_dir: Path,
     """
     project_dir = project_dir.resolve()
     name = project_dir.name
+
+    # ------------------------------------------------------------------
+    # 优先：以 .xpr 为唯一真源
+    #
+    # .xpr 里登记了什么就是工程里有什么——包含 hex/coe 这类数据文件。
+    # 早先这里只按目录扫 rtl/constrs/tb/ip，导致 xxpr 登记的数据文件
+    # （init/*.hex、*.coe）永远收不到，导出包缺文件、Vivado 综合报找不到。
+    # 扫描只在「没有 .xpr」时作为兜底。
+    # ------------------------------------------------------------------
+    xpr_path = project_dir / f"{name}.xpr"
+    if not xpr_path.exists():
+        cands = sorted(project_dir.glob("*.xpr"))
+        xpr_path = cands[0] if cands else None
+    if xpr_path is not None and xpr_path.exists():
+        try:
+            info = parse_xpr_files(xpr_path)
+        except Exception:
+            info = None
+        if info:
+            exclude_r = {q.resolve() for q in (exclude_verilogs or set())}
+
+            def _inside(f: Path) -> Path | None:
+                """只收工程目录内、且磁盘上真实存在的文件。
+
+                .xpr 里可能登记 `$PPRDIR/../shared/lib.v` 这类工程外路径
+                （Vivado "Add Files" 不拷贝时的常见写法），或早被删掉的文件。
+                不在这里拦，下游 `relative_to` 会抛 ValueError，整个导出直接失败。
+                工程外文件的正确归宿是导出时的 `external/` 逻辑，不该混进这里。
+                """
+                try:
+                    r = f.resolve()
+                    r.relative_to(project_dir)
+                except (ValueError, OSError):
+                    return None
+                return r if r.is_file() else None
+
+            rtl_f, sv_f, data_f = [], [], []
+            for f in info.get("sources", []):
+                rf = _inside(f)
+                if rf is None or rf in exclude_r:
+                    continue
+                suf = rf.suffix.lower()
+                if suf == ".v":
+                    rtl_f.append(rf)
+                elif suf in (".sv", ".vhd", ".vhdl", ".vh", ".svh"):
+                    # VHDL 与头文件也进 sv 桶：generate_xpr 会并进 sources_1，
+                    # 而 _project_sources 只取 .v/.sv，不影响 yosys 输入（审计 E3）
+                    sv_f.append(rf)
+                elif suf in DATA_FILE_EXTS:
+                    data_f.append(rf)
+                # 其余（.tcl/.vh/.vhd 等）暂不收，避免改变既有行为
+            tb_f = []
+            for f in info.get("sims", []):
+                rf = _inside(f)
+                if rf is not None and rf.suffix.lower() in (".v", ".sv") and rf not in exclude_r:
+                    tb_f.append(rf)
+
+            def _keep(paths) -> list[Path]:
+                return sorted({r for r in (_inside(f) for f in paths) if r is not None})
+
+            return {
+                "rtl": sorted(set(rtl_f)),
+                "sv": sorted(set(sv_f)),
+                "tb": sorted(set(tb_f)),
+                "constrs": _keep(info.get("constrs", [])),
+                "ips": _keep(info.get("ips", [])),
+                "data": sorted(set(data_f)),
+            }
 
     exclude = {p.resolve() for p in (exclude_verilogs or set())}
     # 支持多种目录结构：rtl/、src/、<name>.srcs/sources_1/new/
@@ -130,7 +204,9 @@ def collect_project_files(project_dir: Path,
                     ip_files.append(f)
 
     return {"rtl": rtl_files, "sv": sv_files, "tb": tb_files,
-            "constrs": xdc_files, "ips": ip_files}
+            "constrs": xdc_files, "ips": ip_files,
+            # 扫描兜底拿不到数据文件（它们可能在任意目录），显式给空
+            "data": []}
 
 
 def generate_xpr(project_dir: Path, top: str, part: str = "xc7a100tcsg324-1",
@@ -151,12 +227,14 @@ def generate_xpr(project_dir: Path, top: str, part: str = "xc7a100tcsg324-1",
         xdc_files = list(files.get("constrs") or [])
         tb_files = list(files.get("tb") or [])
         ip_files = list(files.get("ips") or [])
+        data_files = list(files.get("data") or [])
     else:
         scanned = collect_project_files(project_dir, exclude_verilogs, ips)
         rtl_files = scanned["rtl"]
         sv_files = scanned["sv"]
         xdc_files = scanned["constrs"]
         tb_files = scanned["tb"]
+        data_files = scanned.get("data") or []
         ip_files = scanned["ips"]
 
     def rel(p: Path) -> str:
@@ -198,6 +276,19 @@ def generate_xpr(project_dir: Path, top: str, part: str = "xc7a100tcsg324-1",
 
     ip_entries = "".join(src_entry(p) for p in ip_files)
 
+    # 数据文件（hex/coe）：**Vivado 用 SFType="MIF" 标记它是内存初始化文件**，
+    # 且 UsedIn 只给 synthesis + simulation（不给 implementation）。
+    # 套用 src_entry 会让 Vivado 认不出它是初值文件——综合时 $readmemh 找不到源。
+    def _data_entry(p: Path) -> str:
+        return (f'      <File Path="{_esc(rel(p))}">\n'
+                f'        <FileInfo SFType="MIF">\n'
+                f'          <Attr Name="UsedIn" Val="synthesis"/>\n'
+                f'          <Attr Name="UsedIn" Val="simulation"/>\n'
+                f'        </FileInfo>\n'
+                f'      </File>\n')
+
+    data_entries = "".join(_data_entry(p) for p in data_files)
+
     proj_id = uuid.uuid4().hex
     xpr_path = "$PPRDIR/" + f"{name}.xpr"
 
@@ -219,7 +310,7 @@ def generate_xpr(project_dir: Path, top: str, part: str = "xc7a100tcsg324-1",
   <FileSets Version="1" Minor="31">
     <FileSet Name="sources_1" Type="DesignSrcs" RelSrcDir="$PSRCDIR" RelGenDir="$PGENDIR/sources_1">
       <Filter Type="Srcs"/>
-{ip_entries}{src_entries}      <Config>
+{ip_entries}{src_entries}{data_entries}      <Config>
         <Option Name="DesignMode" Val="RTL"/>
         <Option Name="TargetLanguage" Val="Verilog"/>
         <Option Name="TopModule" Val="{_esc(top)}"/>
@@ -408,7 +499,11 @@ def parse_xpr_files(path: Path) -> dict:
 
 
 def remove_file_from_xpr(xpr_path: Path, file_to_remove: Path) -> bool:
-    """从 .xpr 的 FileSet 里移除指定文件（磁盘文件保留）。"""
+    """从 .xpr 的 FileSet 里移除指定文件（磁盘文件保留）。
+
+    **按完整相对路径匹配**，不按 basename：工程里常有
+    `rtl/foo.v` 与 `rtl/sub/foo.v` 同名不同目录，按 basename 会一次删两个。
+    """
     import xml.etree.ElementTree as ET
     try:
         tree = ET.parse(str(xpr_path))
@@ -416,14 +511,145 @@ def remove_file_from_xpr(xpr_path: Path, file_to_remove: Path) -> bool:
     except Exception:
         return False
 
-    target = file_to_remove.name
+    project_dir = xpr_path.parent.resolve()
+    try:
+        rel = str(file_to_remove.resolve().relative_to(project_dir)).replace("\\", "/")
+    except (ValueError, OSError):
+        return False
+    # $PSRCDIR 解析到 <工程>.srcs/，所以若文件在其下，还要匹配那种写法
+    want = {"$PPRDIR/" + rel, rel}
+    srcs_dir = project_dir / f"{project_dir.name}.srcs"
+    try:
+        rel_srcs = str(file_to_remove.resolve().relative_to(srcs_dir.resolve())).replace("\\", "/")
+        want.add("$PSRCDIR/" + rel_srcs)
+    except (ValueError, OSError):
+        pass
+
     removed = False
     for fs in root.iter("FileSet"):
         for f in list(fs.findall("File")):
-            path = f.get("Path", "")
-            if Path(path.replace("\\", "/")).name == target:
+            path = (f.get("Path") or "").replace("\\", "/")
+            if path in want:
                 fs.remove(f)
                 removed = True
     if removed:
         tree.write(str(xpr_path), encoding="UTF-8", xml_declaration=True)
     return removed
+
+
+def _fileset_for(path: Path) -> str:
+    """按扩展名决定该进哪个 FileSet。
+
+    **必须分开**：.xdc 进 sources_1 的话，Vivado 不会当约束用，
+    而重新读 .xpr 时按扩展名分类会把它丢掉——用户的约束静默消失（审计 E1）。
+    """
+    suf = path.suffix.lower()
+    if suf in (".xdc", ".tcl"):
+        return "constrs_1"
+    if suf in (".v", ".sv", ".vh", ".svh", ".vhd", ".vhdl", ".xci",
+               ".hex", ".coe", ".mif"):
+        return "sources_1"
+    return "sources_1"
+
+
+def add_file_to_xpr(xpr_path: Path, file_to_add: Path,
+                    fileset_name: str | None = None) -> bool:
+    """把文件加入 .xpr 的 FileSet（已在则跳过）。返回是否新增。
+
+    `fileset_name` 省略时按扩展名自动选择（.xdc → constrs_1，其余 → sources_1）。
+    UsedIn 按 Vivado 对自己的 .v 的写法给三个（synthesis/implementation/
+    simulation）——少写会让 Vivado 只做综合不做实现，或反之。
+    """
+    if fileset_name is None:
+        fileset_name = _fileset_for(file_to_add)
+    import xml.etree.ElementTree as ET
+    try:
+        tree = ET.parse(str(xpr_path))
+        root = tree.getroot()
+    except Exception:
+        return False
+
+    project_dir = xpr_path.parent.resolve()
+    try:
+        rel = "$PPRDIR/" + str(file_to_add.resolve().relative_to(project_dir)).replace("\\", "/")
+    except ValueError:
+        return False
+
+    # 找目标 FileSet；没有就放弃（不擅自创建新 FileSet）
+    target_fs = None
+    for fs in root.iter("FileSet"):
+        if fs.get("Name") == fileset_name:
+            target_fs = fs
+            break
+    if target_fs is None:
+        return False
+
+    rel_norm = rel.replace("\\", "/")
+    for f in target_fs.findall("File"):
+        if (f.get("Path") or "").replace("\\", "/") == rel_norm:
+            return False          # 已登记，幂等
+
+    new_f = ET.SubElement(target_fs, "File")
+    new_f.set("Path", rel)
+    info_el = ET.SubElement(new_f, "FileInfo")
+    for used in ("synthesis", "implementation", "simulation"):
+        a = ET.SubElement(info_el, "Attr")
+        a.set("Name", "UsedIn")
+        a.set("Val", used)
+    # 把新条目挪到 <Config> 之前，保持 Vivado 的书写顺序（Config 必须在最后）
+    cfg = target_fs.find("Config")
+    if cfg is not None:
+        target_fs.remove(new_f)
+        target_fs.insert(list(target_fs).index(cfg), new_f)
+
+    tree.write(str(xpr_path), encoding="UTF-8", xml_declaration=True)
+    return True
+
+
+def swap_ip_in_xpr(xpr_path: Path, xci: Path, compat_v: Path) -> dict:
+    """把某个 IP 在 .xpr 里「换成」开源链替代模块。
+
+    动作（幂等）：
+      1. 移出 `<IP>.xci`
+      2. 移出 `<IP>.v` 与 `<IP>_*.v`（Vivado 从 .xci 生成的包装与实现，若登记过）
+      3. 加入 `<IP>_compat.v`
+
+    **不删磁盘文件**，只改 .xpr 条目。导出时按清单反向还原。
+
+    返回 {"removed": [...], "added": bool}。
+    """
+    import xml.etree.ElementTree as ET
+    try:
+        tree = ET.parse(str(xpr_path))
+        root = tree.getroot()
+    except Exception:
+        return {"removed": [], "added": False}
+
+    stem = xci.stem
+    # 只移除**精确同名**的两个：<IP>.xci 与 <IP>.v。
+    #
+    # 早先用过 `<IP>_*.v` 前缀通配，会连用户手写的
+    # `<IP>_wrapper.v`、`<IP>_tb.v` 一起删掉——那些文件的 module 名与替代品
+    # 不同名，本来就不冲突，删了只会让工程永久缺文件。
+    # Vivado 的实现文件 `<IP>_clk_wiz.v` 同理：module 叫 `<IP>_clk_wiz`，
+    # 与替代品 `<IP>` 不冲突，留着无害。
+    want_remove = {f"{stem}.xci".lower(), f"{stem}.v".lower()}
+    removed: list[str] = []
+    # 只在 sources_1 里动：sim_1 放的是 testbench，不该被 IP 替换影响
+    for fs in root.iter("FileSet"):
+        if fs.get("Name") != "sources_1":
+            continue
+        for f in list(fs.findall("File")):
+            path = (f.get("Path") or "").replace("\\", "/")
+            base = path.rsplit("/", 1)[-1].lower()
+            # 替代模块自己不能被移除（否则第 2 次调用会先删后加，add 失败就丢了）
+            if base == compat_v.name.lower():
+                continue
+            if base in want_remove:
+                fs.remove(f)
+                removed.append(base)
+    if removed:
+        tree.write(str(xpr_path), encoding="UTF-8", xml_declaration=True)
+
+    added = add_file_to_xpr(xpr_path, compat_v)
+    return {"removed": removed, "added": added}

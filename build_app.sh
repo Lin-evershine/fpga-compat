@@ -27,7 +27,7 @@ restore() {
 }
 trap restore EXIT INT TERM
 
-echo "[1/5] 检查依赖"
+echo "[1/5] 检查依赖与工具链完整性"
 PYTHONPATH="$HOME/.pylib" python3 -c "import PySide6, PyInstaller" 2>/dev/null || {
     echo "缺依赖。先装："
     echo "  python3 -m pip install --target ~/.pylib 'PySide6==$PYSIDE_VERSION' pyinstaller"
@@ -35,7 +35,27 @@ PYTHONPATH="$HOME/.pylib" python3 -c "import PySide6, PyInstaller" 2>/dev/null |
 }
 ACTUAL=$(PYTHONPATH="$HOME/.pylib" python3 -c "import PySide6; print(PySide6.__version__)")
 echo "      PySide6 $ACTUAL"
-echo "[1/5] 检查依赖 ✓"
+
+# 工具链完整性——漏任何一项，打出来的 app 都要到用户手里才炸。
+# 这三条都是实际踩过的坑：nextpnr 缺 share、.pylib 缺 fasm。
+missing=0
+check() {
+    if [ -e "$2" ]; then printf '      ✅ %s\n' "$1"
+    else printf '      ❌ %s  → 缺 %s\n' "$1" "$2"; missing=$((missing+1)); fi
+}
+check "yosys"                 "tools/.toolchain/oss-cad-suite/bin/yosys"
+check "nextpnr 可执行"        "tools/nextpnr/build/nextpnr-himbaechel"
+check "nextpnr 器件库(share)" "tools/nextpnr/build/share/himbaechel/xilinx"
+check "fasm2frames"           "tools/prjxray/utils/fasm2frames.py"
+check "prjxray 数据库"        "tools/prjxray-db/artix7"
+check "fasm 库(.pylib)"       "tools/.pylib/fasm"
+check "yaml 库(.pylib)"       "tools/.pylib/yaml"
+if [ "$missing" -gt 0 ]; then
+    echo "      工具链缺 $missing 项，打包会生成跑不通的 app。已中止。"
+    echo "      （tools/ 是指向 ~/大肥鱼/ 真库的符号链接，确认那些库还在）"
+    exit 1
+fi
+echo "[1/5] 检查依赖与工具链 ✓"
 
 echo "[2/5] 临时移走 oss-cad-suite 的 Qt"
 [ -d "$FW" ] && mv "$FW" "$FW_BACKUP" && echo "      $FW → $FW_BACKUP"

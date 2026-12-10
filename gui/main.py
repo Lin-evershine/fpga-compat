@@ -2458,21 +2458,49 @@ export PYTHONPATH="{root}/.pylib:{root}/prjxray:$PYTHONPATH"
 export CCACHE_DIR="{root}/.ccache"
 
 echo "=== [1/5] Yosys 综合 ==="
-yosys -p "read_verilog -sv -unroll-limit 1000000 {files}; synth_xilinx -family xc7 -top {top}; flatten; json -o {top}.json" 2>&1 | tail -3
+set +e
+yosys -p "read_verilog -sv -unroll-limit 1000000 {files}; synth_xilinx -family xc7 -top {top}; flatten; json -o {top}.json" 2>&1
+YS_RC=$?
+set -e
+if [ "$YS_RC" -ne 0 ]; then
+    echo "ERROR: Yosys 综合失败（退出码 $YS_RC）"
+    exit "$YS_RC"
+fi
 [ -f "{top}.json" ] || {{ echo "ERROR: 综合失败，没有生成 {top}.json"; exit 1; }}
 
 echo "=== [2/5] nextpnr 布局布线 ==="
-{root}/nextpnr/build/nextpnr-himbaechel --device xc7a100tcsg324-1 \
-    --json {top}.json --vopt xdc="{xdc}" --vopt fasm={top}.fasm --report {top}.rpt 2>&1 | grep -iE "max frequency|error|warning|fail" | tail -10
+set +e
+"{root}"/nextpnr/build/nextpnr-himbaechel --device xc7a100tcsg324-1 \
+    --json {top}.json --vopt xdc="{xdc}" --vopt fasm={top}.fasm --report {top}.rpt 2>&1 | tee "{top}_nextpnr.log"
+NP_RC=${{PIPESTATUS[0]}}
+set -e
+if [ "$NP_RC" -ne 0 ]; then
+    echo "ERROR: 布局布线失败（退出码 $NP_RC），完整输出见上方与 {top}_nextpnr.log"
+    exit "$NP_RC"
+fi
 
 echo "=== [3/5] FASM -> frames ==="
-python3 {root}/prjxray/utils/fasm2frames.py --db-root {root}/prjxray-db/artix7 \
-    --part {DEV} {top}.fasm {top}.frames 2>&1 | tail -1
+set +e
+python3 "{root}"/prjxray/utils/fasm2frames.py --db-root "{root}"/prjxray-db/artix7 \
+    --part {DEV} {top}.fasm {top}.frames 2>&1
+FR_RC=$?
+set -e
+if [ "$FR_RC" -ne 0 ]; then
+    echo "ERROR: fasm2frames 失败（退出码 $FR_RC）"
+    exit "$FR_RC"
+fi
 
 echo "=== [4/5] frames -> bit ==="
-{root}/prjxray/build/tools/xc7frames2bit \
-    --part_file {root}/prjxray-db/{FAM}/{DEV}/part.yaml \
-    --frm_file {top}.frames --output_file {top}.bit 2>&1 | tail -1
+set +e
+"{root}"/prjxray/build/tools/xc7frames2bit \
+    --part_file "{root}"/prjxray-db/{FAM}/{DEV}/part.yaml \
+    --frm_file {top}.frames --output_file {top}.bit 2>&1
+BT_RC=$?
+set -e
+if [ "$BT_RC" -ne 0 ]; then
+    echo "ERROR: xc7frames2bit 失败（退出码 $BT_RC）"
+    exit "$BT_RC"
+fi
 
 echo "=== [5/5] 修 bit 头部（补 part 名）==="
 python3 - <<'PYEOF'

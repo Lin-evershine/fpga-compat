@@ -102,5 +102,5 @@ app = BUNDLE(
     name='FPGA Compat.app',
     icon='icon.icns',
     bundle_identifier='com.fpga-compat.app',
-    version='2.0',
+    version='2.1',
 )
